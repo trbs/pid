@@ -50,7 +50,7 @@ logging. In particular, the open handlers should be preserved::
   import logging.config
 
   import daemon
-  from pid impor PidFile
+  from pid import PidFile
 
   logging.config.fileConfig(fname="logging.conf", disable_existing_loggers=False)
   log = logging.getLogger(__name__)
@@ -91,7 +91,7 @@ Decorator
 PidFile can also be used a a decorator::
 
   from pid.decorator import pidfile
-  
+
   @pidfile()
   def main():
     pass
@@ -109,6 +109,19 @@ PidFileAlreadyRunningError when running a program twice.
 
 If you just want to know if a program is already running its easiest to catch
 just PidFileError since it will capture all possible PidFile exceptions.
+
+Platform Support & Caveats
+--------------------------
+
+The win32 implementation (`pid.win32`) is untested by the developers. CI does
+not run on Windows and none of the maintainers work on that platform, so the
+Windows specific code paths -- `msvcrt` based locking, the `psutil` based
+process check and the platform specific pid file locations -- are not
+validated before a release.
+
+The code is shipped in the hope that it works and we do appreciate issue
+reports from Windows users, but please expect rough edges and be prepared to
+help debug a report.
 
 Behaviour
 ---------
