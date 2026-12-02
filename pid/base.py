@@ -4,10 +4,14 @@ import errno
 import atexit
 import signal
 import logging
+import stat
 import tempfile
 from .utils import (
     determine_pid_directory,
     effective_access,
+    is_within_directory,
+    lstat_or_none,
+    nofollow_errnos,
 )
 try:
     from contextlib import ContextDecorator as BaseObject
@@ -17,10 +21,39 @@ except ImportError:
 
 DEFAULT_PID_DIR = determine_pid_directory()
 DEFAULT_CHMOD = 0o644
+O_NOFOLLOW_ERRNOS = nofollow_errnos()
 PID_CHECK_EMPTY = "PID_CHECK_EMPTY"
 PID_CHECK_NOFILE = "PID_CHECK_NOFILE"
 PID_CHECK_SAMEPID = "PID_CHECK_SAMEPID"
 PID_CHECK_NOTRUNNING = "PID_CHECK_NOTRUNNING"
+
+
+def _trusted_uids():
+    """Return a set of trusted user ids.
+
+    User ids that cannot be an unprivileged local attacker.
+    """
+    uids = [0]
+    if hasattr(os, "geteuid"):
+        uids.append(os.geteuid())
+    if hasattr(os, "getuid"):
+        uids.append(os.getuid())
+    return frozenset(uids)
+
+
+def _symlink_is_trusted(st, parent_st):
+    """Return True if an existing symlink could not have been planted here.
+
+    The link itself must be owned by root or by us, and its parent directory
+    must either be owned by root or by us, or carry the sticky bit -- which
+    stops anyone but the owner from replacing or removing the entry.
+    """
+    trusted_uids = _trusted_uids()
+    if st.st_uid not in trusted_uids:
+        return False
+    if parent_st.st_uid in trusted_uids:
+        return True
+    return bool(parent_st.st_mode & stat.S_ISVTX)
 
 
 class PidFileError(Exception):
@@ -111,17 +144,88 @@ class PidFileBase(BaseObject):
             else:
                 piddir = tempfile.gettempdir()
 
-        if os.path.exists(piddir) and not os.path.isdir(piddir):
+        # NB: os.path.isdir() follows symlinks, so it cannot be used to decide
+        # whether the pid file directory is safe (CWE-59). An attacker able to
+        # write to the parent could pre-create piddir as a symlink into a
+        # victim owned directory; isdir() reports True, makedirs() is skipped
+        # and the pid file is written into the victim directory instead.
+        st = lstat_or_none(piddir)
+        if st is None:
+            try:
+                os.makedirs(piddir)
+            except OSError as exc:
+                if exc.errno != errno.EEXIST:
+                    raise
+                # Somebody else won the race -- find out what is there now.
+                st = lstat_or_none(piddir)
+                if st is None:
+                    raise
+            else:
+                # We created it ourselves, so it is ours and cannot be a
+                # symlink: mkdir() fails with EEXIST on an existing symlink.
+                st = lstat_or_none(piddir)
+
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            parent_st = lstat_or_none(os.path.dirname(os.path.abspath(piddir)))
+            if parent_st is None or not _symlink_is_trusted(st, parent_st):
+                raise PidFileError(
+                    "Refusing to use pid file directory '%s' because it is an untrusted symbolic link" % piddir)
+            st = os.stat(piddir)
+
+        if st is None or not stat.S_ISDIR(st.st_mode):
             raise IOError("Pid file directory '%s' exists but is not a directory" % piddir)
-        if not os.path.isdir(piddir):
-            os.makedirs(piddir)
+
+        filename = os.path.abspath(os.path.join(piddir, pidname))
+
         if not effective_access(piddir, os.R_OK):
             raise IOError("Pid file directory '%s' cannot be read" % piddir)
         if not effective_access(piddir, os.W_OK | os.X_OK):
             raise IOError("Pid file directory '%s' cannot be written to" % piddir)
 
-        filename = os.path.abspath(os.path.join(piddir, pidname))
+        # O_NOFOLLOW only protects the last path component, so make sure the
+        # pid file was not redirected out of the pid directory by a symlinked
+        # intermediate directory (CWE-59).
+        real_piddir = os.path.realpath(piddir)
+        real_filename = os.path.realpath(filename)
+        if not is_within_directory(real_filename, real_piddir):
+            raise PidFileError(
+                "Pid file '%s' resolves outside of pid file directory '%s'" % (filename, piddir))
+
         return filename
+
+    def _open_pidfile(self, flags, mode, purpose):
+        """Open self.filename without ever following a symlink (CWE-59).
+
+        Returns a file object that owns the descriptor, so callers get the
+        usual ``with``/close semantics and never have to juggle a bare fd.
+        """
+        # O_NOFOLLOW is not available on all platforms (e.g. Windows), where
+        # this racy check is the only protection we can offer.
+        if not hasattr(os, "O_NOFOLLOW") and os.path.islink(self.filename):
+            raise PidFileError(
+                "Refusing to use pid file '%s' for %s because it is a symbolic link"
+                % (self.filename, purpose))
+
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+        try:
+            # Created 0o600 on purpose: _chmod() widens it again once pid
+            # owns the file, so the file is never briefly world readable
+            # while it still could be a symlink to someone else's file.
+            fd = os.open(self.filename, flags, 0o600)
+        except OSError as exc:
+            if exc.errno in O_NOFOLLOW_ERRNOS:
+                raise PidFileError(
+                    "Refusing to use pid file '%s' for %s because it is a symbolic link"
+                    % (self.filename, purpose))
+            raise
+
+        try:
+            return os.fdopen(fd, mode)
+        except Exception:
+            # os.fdopen() does not take ownership of the descriptor when it
+            # fails, so close it here to avoid leaking it.
+            os.close(fd)
+            raise
 
     def _register_term_signal(self):
         register_term_signal_handler = self.register_term_signal_handler
@@ -182,7 +286,7 @@ class PidFileBase(BaseObject):
 
         if self.fh is None:
             if self.filename and os.path.isfile(self.filename):
-                with open(self.filename, "r") as fh:
+                with self._open_pidfile(os.O_RDONLY, "r", "checking") as fh:
                     return self._inner_check(fh)
             return PID_CHECK_NOFILE
 
@@ -192,7 +296,9 @@ class PidFileBase(BaseObject):
         self.setup()
 
         self.logger.debug("%r create pidfile: %s", self, self.filename)
-        self.fh = open(self.filename, "a+")
+        # NB: no O_TRUNC/O_EXCL here -- the file is only truncated below, after
+        # check() has cleared it, and stale pidfiles have to stay reusable.
+        self.fh = self._open_pidfile(os.O_RDWR | os.O_CREAT | os.O_APPEND, "a+", "creating")
         if self.lock_pidfile:
             try:
                 self._flock(self.fh.fileno())

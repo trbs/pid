@@ -1,6 +1,46 @@
 import os
 import sys
+import errno
 import tempfile
+
+
+def nofollow_errnos():
+    """Return the errno values open() reports when O_NOFOLLOW refuses a link.
+
+    POSIX specifies ELOOP, but the BSDs diverge: FreeBSD and DragonFly report
+    EMLINK, NetBSD reports EFTYPE. EFTYPE is only requested on NetBSD, since
+    elsewhere it also means an unrelated file type error. EMLINK is safe to
+    accept everywhere: the only other flag producing it is O_NOLINKS, which is
+    never used here.
+    """
+    names = ["ELOOP", "EMLINK"]
+    if sys.platform.startswith("netbsd"):
+        names.append("EFTYPE")
+
+    return frozenset(
+        value for value in (getattr(errno, name, None) for name in names)
+        if value is not None
+    )
+
+
+def lstat_or_none(path):
+    """Return os.lstat(path), or None when it cannot be stated."""
+    try:
+        return os.lstat(path)
+    except OSError:
+        return None
+
+
+def is_within_directory(path, directory):
+    """Return True if path is directory itself or located inside it.
+
+    Both arguments must already be resolved (realpath) so that a symlinked
+    intermediate directory cannot be used to escape.
+    """
+    if path == directory:
+        return True
+    prefix = directory if directory.endswith(os.sep) else directory + os.sep
+    return path.startswith(prefix)
 
 
 def effective_access(*args, **kwargs):

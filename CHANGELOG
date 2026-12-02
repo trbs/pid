@@ -1,6 +1,20 @@
 Changelog
 =========
 
+3.0.5
+-----
+
+ - Do not follow symlinks when creating or checking the pid file (CWE-59). The
+   pid file is now opened with ``O_NOFOLLOW`` and refused when it is one.
+   Reported by Mohammad Adnan (CyStack red team).
+ - Do not follow symlinks when validating the pid file directory (CWE-59).
+ - A pid file resolving outside the pid file directory is now refused (CWE-59).
+ - Pid file is now created with mode 0o600 and the configured chmod is
+   applied only once pid owns the file (CWE-377, CWE-732). The default chmod
+   is unchanged (0o644). An explicit `chmod=None` now yields 0o600 instead of
+   the process umask.
+
+
 3.0.4
 -----
 
