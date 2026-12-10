@@ -4,6 +4,12 @@ import errno
 import tempfile
 
 
+# Largest pid we will accept, chosen to be portable without probing the
+# platform: 4_194_304 is Linux's maximum kernel.pid_max, and 32_768 is the
+# ceiling every 32-bit pid space we support stays under.
+PID_T_MAX = 4_194_304 if sys.maxsize > 2**32 else 32_768
+
+
 def nofollow_errnos() -> frozenset[int]:
     """Return the errno values open() reports when O_NOFOLLOW refuses a link.
 

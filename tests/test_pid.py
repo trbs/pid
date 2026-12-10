@@ -11,6 +11,7 @@ from subprocess import run
 from unittest.mock import patch
 
 import pid
+from pid.utils import PID_T_MAX
 
 pid.DEFAULT_PID_DIR = tempfile.gettempdir()
 
@@ -363,8 +364,10 @@ def test_pid_check_const_notrunning():
         with pid.PidFile() as pidfile:
             assert pidfile.filename is not None
             with open(pidfile.filename, "w") as f:
-                # hope this does not clash
-                f.write("999999999\n")
+                # Just under the ceiling: in range, and no real process will
+                # have this pid. Must stay <= PID_T_MAX or check() rejects it
+                # as out of range rather than reporting it as not running.
+                f.write(f"{PID_T_MAX - 1}\n")
                 f.flush()
                 assert pidfile.check() == pid.PID_CHECK_NOTRUNNING
         assert not os.path.exists(pidfile.filename)
@@ -924,3 +927,131 @@ def test_nofollow_errnos_gates_eftype_per_platform():
         assert errno.EMLINK in errnos
         if eftype is not None:
             assert eftype in errnos
+
+
+# --- pid validation and failed-check cleanup (CWE-20, CWE-552, CWE-209) ----
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize("content", ["-1\n", "0\n", "+42\n", "1_000\n", "١٢٣\n", "１２３\n", "99999999999999999999\n"])
+def test_pid_rejects_non_canonical_pid(content):
+    # create() only writes ASCII digits, so anything else is tampering or
+    # corruption. Coercing it is unsafe: int() accepts '-1' and a negative
+    # value reaching kill(2) signals every process the caller may signal.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="bogus", piddir=piddir)
+    pidfile.setup()
+    assert pidfile.filename is not None
+    with open(pidfile.filename, "w") as fh:
+        fh.write(content)
+
+    with pytest.raises(pid.PidFileUnreadableError):
+        pidfile.check()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize("content,expected", [("007\n", pid.PID_CHECK_NOTRUNNING), ("42\n", pid.PID_CHECK_NOTRUNNING)])
+def test_pid_accepts_canonical_pid_forms(content, expected):
+    # Leading zeros are still strict digits and a valid pid, so they must not
+    # be refused -- only non-digit text is.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="padded", piddir=piddir)
+    pidfile.setup()
+    assert pidfile.filename is not None
+    with open(pidfile.filename, "w") as fh:
+        fh.write(content)
+
+    assert pidfile.check() == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_negative_pid_does_not_reach_kill():
+    # Regression: '-1' used to report "already running with pid: -1" and
+    # publish that value on the exception, where a supervisor would pass it
+    # straight to os.kill().
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="neg", piddir=piddir)
+    pidfile.setup()
+    assert pidfile.filename is not None
+    with open(pidfile.filename, "w") as fh:
+        fh.write("-1\n")
+
+    with patch.object(pidfile, "_pid_exists", wraps=pidfile._pid_exists) as spy:
+        with pytest.raises(pid.PidFileUnreadableError):
+            pidfile.check()
+    spy.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_overflow_pid_raises_pidfileerror():
+    # A long digit string used to escape check() as OverflowError, which no
+    # caller catching PidFileError would see.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="overflow", piddir=piddir)
+    pidfile.setup()
+    assert pidfile.filename is not None
+    with open(pidfile.filename, "w") as fh:
+        fh.write("9" * 30 + "\n")
+
+    with pytest.raises(pid.PidFileError):
+        pidfile.check()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_unreadable_check_keeps_the_lock():
+    # A corrupt pid file may be the lock a live process still holds. Refusing
+    # to parse it must not delete it, or a second instance starts unopposed.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="locked", piddir=piddir)
+    pidfile.create()
+    assert pidfile._need_cleanup is True
+    assert pidfile.filename is not None
+
+    with open(pidfile.filename, "w") as fh:
+        fh.write("tampered\n")
+
+    with pytest.raises(pid.PidFileUnreadableError):
+        pidfile.check()
+
+    assert os.path.exists(pidfile.filename)
+    assert open(pidfile.filename, "r").read() == "tampered\n"
+
+    # The lock survives, so a second instance is still refused.
+    other = pid.PidFile(pidname="locked", piddir=piddir)
+    with pytest.raises(pid.PidFileAlreadyLockedError):
+        other.create()
+
+    pidfile.close(cleanup=False)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_unreadable_error_does_not_leak_content():
+    # The rejection message must not carry pid file bytes into logs, and must
+    # not chain int()'s ValueError, whose text quotes the leading 16 bytes.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="secret", piddir=piddir)
+    pidfile.setup()
+    assert pidfile.filename is not None
+    with open(pidfile.filename, "w") as fh:
+        fh.write("AKIAIOSFODNN7EXAMPLE\n")
+
+    with pytest.raises(pid.PidFileUnreadableError) as excinfo:
+        pidfile.check()
+
+    assert "AKIA" not in str(excinfo.value)
+    assert excinfo.value.__cause__ is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_above_ceiling_is_rejected():
+    # Strict digits, but out of range. Without the ceiling this reaches
+    # kill(2) and raises OverflowError, which no caller catching
+    # PidFileError would see.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="ceiling", piddir=piddir)
+    pidfile.setup()
+    assert pidfile.filename is not None
+    with open(pidfile.filename, "w") as fh:
+        fh.write(f"{PID_T_MAX + 1}\n")
+
+    with pytest.raises(pid.PidFileUnreadableError):
+        pidfile.check()

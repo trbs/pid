@@ -16,6 +16,7 @@ from .utils import (
     is_within_directory,
     lstat_or_none,
     nofollow_errnos,
+    PID_T_MAX,
 )
 
 
@@ -269,19 +270,48 @@ class PidFileBase(ContextDecorator):
 
             signal.signal(signal.SIGTERM, sigterm_noop_handler)
 
+    def _pidfile_unreadable(self, fh: TextIO, reason: str) -> PidFileUnreadableError:
+        """Build the refusal, keeping any lock we already hold.
+
+        A pid file we cannot parse is evidence of tampering, truncation or a
+        full disk, and refusing it must not cost us the lock (CWE-552). The
+        flock lives on the descriptor, so closing our own handle would release
+        it and let a second instance start unopposed -- therefore only the
+        transient read handle opened by check() is released here, and the file
+        is never deleted, so the operator has something to inspect.
+        """
+        if fh is not self.fh:
+            # Transient handle from check(): nothing is locked through it.
+            self.close(fh=fh, cleanup=False)
+        # Never interpolate the content: it reaches the exception message and
+        # then the logs (CWE-209).
+        return PidFileUnreadableError(f"Pid file '{self.filename}' {reason}")
+
     def _inner_check(self, fh: TextIO) -> str:
         try:
             fh.seek(0)
             pid_str = fh.read(16).split("\n", 1)[0].strip()
-            if not pid_str:
-                return PID_CHECK_EMPTY
-            pid = int(pid_str)
-        except (IOError, ValueError) as exc:
-            self.close(fh=fh)
-            raise PidFileUnreadableError(exc)
-        else:
-            if self.allow_samepid and self.pid == pid:
-                return PID_CHECK_SAMEPID
+        except IOError as exc:
+            raise self._pidfile_unreadable(fh, "could not be read") from exc
+
+        if not pid_str:
+            return PID_CHECK_EMPTY
+
+        # create() only ever writes ASCII digits, so anything else means the
+        # file was tampered with or corrupted (CWE-20). Coercing it is not
+        # safe: int() accepts '-1', '+42', '1_000' and non-ASCII digits, and a
+        # negative value reaching kill(2) signals every process the caller is
+        # allowed to signal. Validate the text, then the value, and only then
+        # let it near _pid_exists().
+        if not (pid_str.isascii() and pid_str.isdigit()):
+            raise self._pidfile_unreadable(fh, "does not contain a valid pid")
+
+        pid = int(pid_str)
+        if pid <= 0 or pid > PID_T_MAX:
+            raise self._pidfile_unreadable(fh, "contains an out of range pid")
+
+        if self.allow_samepid and self.pid == pid:
+            return PID_CHECK_SAMEPID
 
         try:
             if self._pid_exists(pid):
