@@ -35,7 +35,7 @@ dev = ["ruff", "mypy"]
 Homepage = "https://github.com/trbs/pid/"
 
 [tool.uv.build-backend]
-source-include = ["tests/**", "CHANGELOG", "AUTHORS"]
+source-include = ["examples/**", "tests/**", "CHANGELOG", "AUTHORS"]
 
 [tool.ruff]
 line-length = 1000

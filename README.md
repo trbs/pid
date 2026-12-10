@@ -12,6 +12,17 @@ PidFile class featuring:
 - chown
 - custom exceptions
 
+Examples
+--------
+
+Runnable examples live in the [examples](examples/) directory. Each one is a
+standalone script that writes its pid file into a temporary directory and cleans
+up after itself, so they can be run as-is from a source checkout:
+
+```console
+uv run python examples/basic.py
+```
+
 Symlink and hardlink protection
 -------------------------------
 
