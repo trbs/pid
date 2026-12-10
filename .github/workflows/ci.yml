@@ -23,6 +23,8 @@ jobs:
         run: uv sync --extra tests
       - name: Lint
         run: uv run ruff check .
+      - name: Type check
+        run: uv run mypy src tests
       - name: Test
         run: uv run pytest --cov=pid
 

@@ -6,7 +6,10 @@ import signal
 import logging
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import ContextDecorator
+from types import TracebackType
+from typing import TextIO, Self, Literal
 from .utils import (
     determine_pid_directory,
     effective_access,
@@ -25,7 +28,7 @@ PID_CHECK_SAMEPID = "PID_CHECK_SAMEPID"
 PID_CHECK_NOTRUNNING = "PID_CHECK_NOTRUNNING"
 
 
-def _trusted_uids():
+def _trusted_uids() -> frozenset[int]:
     """Return a set of trusted user ids.
 
     User ids that cannot be an unprivileged local attacker.
@@ -38,7 +41,7 @@ def _trusted_uids():
     return frozenset(uids)
 
 
-def _symlink_is_trusted(st, parent_st):
+def _symlink_is_trusted(st: os.stat_result, parent_st: os.stat_result) -> bool:
     """Return True if an existing symlink could not have been planted here.
 
     The link itself must be owned by root or by us, and its parent directory
@@ -66,7 +69,7 @@ class PidFileUnreadableError(PidFileError):
 
 
 class PidFileAlreadyRunningError(PidFileError):
-    def __init__(self, message, pid=None):
+    def __init__(self, message: str | Exception, pid: int | None = None):
         self.message = message
         self.pid = pid
 
@@ -80,13 +83,24 @@ class PidFileBase(ContextDecorator):
         "pid", "pidname", "piddir", "enforce_dotpid_postfix",
         "register_term_signal_handler", "register_atexit", "filename",
         "fh", "lock_pidfile", "chmod", "uid", "gid", "force_tmpdir",
-        "allow_samepid", "_logger", "_is_setup", "_need_cleanup",
+        "allow_samepid", "encoding", "_logger", "_is_setup", "_need_cleanup",
     )
 
-    def __init__(self, pidname=None, piddir=None, enforce_dotpid_postfix=True,
-                 register_term_signal_handler="auto", register_atexit=True,
-                 lock_pidfile=True, chmod=DEFAULT_CHMOD, uid=-1, gid=-1, force_tmpdir=False,
-                 allow_samepid=False):
+    def __init__(
+        self,
+        pidname: str | None = None,
+        piddir: str | None = None,
+        enforce_dotpid_postfix: bool = True,
+        register_term_signal_handler: bool | str | Callable[..., None] = "auto",
+        register_atexit: bool = True,
+        lock_pidfile: bool = True,
+        chmod: int = DEFAULT_CHMOD,
+        uid: int = -1,
+        gid: int = -1,
+        force_tmpdir: bool = False,
+        allow_samepid: bool = False,
+        encoding: str = "utf-8",
+    ):
         self.pidname = pidname
         self.piddir = piddir
         self.enforce_dotpid_postfix = enforce_dotpid_postfix
@@ -98,23 +112,24 @@ class PidFileBase(ContextDecorator):
         self.gid = gid
         self.force_tmpdir = force_tmpdir
         self.allow_samepid = allow_samepid
+        self.encoding = encoding
 
-        self.fh = None
-        self.filename = None
-        self.pid = None
+        self.fh: TextIO | None = None
+        self.filename: str | None = None
+        self.pid: int | None = None
 
-        self._logger = None
+        self._logger: logging.Logger | None = None
         self._is_setup = False
         self._need_cleanup = False
 
     @property
-    def logger(self):
+    def logger(self) -> logging.Logger:
         if not self._logger:
             self._logger = logging.getLogger("PidFile")
 
         return self._logger
 
-    def setup(self):
+    def setup(self) -> None:
         if not self._is_setup:
             self.logger.debug("%r entering setup", self)
             if self.filename is None:
@@ -128,7 +143,7 @@ class PidFileBase(ContextDecorator):
             # setup should only be performed once
             self._is_setup = True
 
-    def _make_filename(self):
+    def _make_filename(self) -> str:
         pidname = self.pidname
         piddir = self.piddir
         if pidname is None:
@@ -190,12 +205,15 @@ class PidFileBase(ContextDecorator):
 
         return filename
 
-    def _open_pidfile(self, flags, mode, purpose):
+    def _open_pidfile(self, flags: int, mode: Literal["r", "a+"], purpose: str) -> TextIO:
         """Open self.filename without ever following a symlink (CWE-59).
 
         Returns a file object that owns the descriptor, so callers get the
         usual ``with``/close semantics and never have to juggle a bare fd.
         """
+        if not self.filename:
+            raise PidFileError("Cannot open pid file because filename is not set")
+
         # O_NOFOLLOW is not available on all platforms (e.g. Windows), where
         # this racy check is the only protection we can offer.
         if not hasattr(os, "O_NOFOLLOW") and os.path.islink(self.filename):
@@ -217,14 +235,14 @@ class PidFileBase(ContextDecorator):
             raise
 
         try:
-            return os.fdopen(fd, mode)
+            return open(fd, mode, encoding=self.encoding, closefd=True)
         except Exception:
             # os.fdopen() does not take ownership of the descriptor when it
             # fails, so close it here to avoid leaking it.
             os.close(fd)
             raise
 
-    def _register_term_signal(self):
+    def _register_term_signal(self) -> None:
         register_term_signal_handler = self.register_term_signal_handler
         if register_term_signal_handler == "auto":
             if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
@@ -241,7 +259,7 @@ class PidFileBase(ContextDecorator):
 
             signal.signal(signal.SIGTERM, sigterm_noop_handler)
 
-    def _inner_check(self, fh):
+    def _inner_check(self, fh: TextIO) -> str:
         try:
             fh.seek(0)
             pid_str = fh.read(16).split("\n", 1)[0].strip()
@@ -264,19 +282,19 @@ class PidFileBase(ContextDecorator):
             self.close(fh=fh, cleanup=False)
             raise
 
-    def _pid_exists(self, pid):
+    def _pid_exists(self, pid: int) -> bool:
         raise NotImplementedError()
 
-    def _flock(self, fileno):
+    def _flock(self, fileno: int) -> None:
         raise NotImplementedError()
 
-    def _chmod(self):
+    def _chmod(self) -> None:
         raise NotImplementedError()
 
-    def _chown(self):
+    def _chown(self) -> None:
         raise NotImplementedError()
 
-    def check(self):
+    def check(self) -> str:
         self.setup()
 
         self.logger.debug("%r check pidfile: %s", self, self.filename)
@@ -289,8 +307,11 @@ class PidFileBase(ContextDecorator):
 
         return self._inner_check(self.fh)
 
-    def create(self):
+    def create(self) -> None:
         self.setup()
+
+        if not self.pid:
+            raise PidFileError("Cannot create pid file because pid number is not detected or set")
 
         self.logger.debug("%r create pidfile: %s", self, self.filename)
         # NB: no O_TRUNC/O_EXCL here -- the file is only truncated below, after
@@ -319,7 +340,7 @@ class PidFileBase(ContextDecorator):
         self.fh.seek(0)
         self._need_cleanup = True
 
-    def close(self, fh=None, cleanup=None):
+    def close(self, fh: TextIO | None = None, cleanup: bool | None = None) -> None:
         self.logger.debug("%r closing pidfile: %s", self, self.filename)
         cleanup = self._need_cleanup if cleanup is None else cleanup
 
@@ -338,9 +359,14 @@ class PidFileBase(ContextDecorator):
                 os.remove(self.filename)
                 self._need_cleanup = False
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         self.create()
         return self
 
-    def __exit__(self, exc_type=None, exc_value=None, exc_tb=None):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_value: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> None:
         self.close()

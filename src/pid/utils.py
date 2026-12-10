@@ -4,7 +4,7 @@ import errno
 import tempfile
 
 
-def nofollow_errnos():
+def nofollow_errnos() -> frozenset[int]:
     """Return the errno values open() reports when O_NOFOLLOW refuses a link.
 
     POSIX specifies ELOOP, but the BSDs diverge: FreeBSD and DragonFly report
@@ -23,7 +23,7 @@ def nofollow_errnos():
     )
 
 
-def lstat_or_none(path):
+def lstat_or_none(path: str | bytes) -> os.stat_result | None:
     """Return os.lstat(path), or None when it cannot be stated."""
     try:
         return os.lstat(path)
@@ -31,7 +31,7 @@ def lstat_or_none(path):
         return None
 
 
-def is_within_directory(path, directory):
+def is_within_directory(path: str, directory: str) -> bool:
     """Return True if path is directory itself or located inside it.
 
     Both arguments must already be resolved (realpath) so that a symlinked
@@ -43,7 +43,7 @@ def is_within_directory(path, directory):
     return path.startswith(prefix)
 
 
-def effective_access(*args, **kwargs):
+def effective_access(*args, **kwargs) -> bool:
     if 'effective_ids' not in kwargs:
         try:
             kwargs['effective_ids'] = os.access in os.supports_effective_ids
@@ -53,7 +53,7 @@ def effective_access(*args, **kwargs):
     return os.access(*args, **kwargs)
 
 
-def determine_pid_directory():
+def determine_pid_directory() -> str:
     if sys.platform == "win32":
         if 'APPDATA' in os.environ:
             paths = [os.environ['APPDATA']]

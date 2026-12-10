@@ -1,16 +1,19 @@
+from typing import Any, TextIO
+
 import msvcrt  # NOQA
 # Using psutil library for windows instead of os.kill call
-import psutil
+import psutil  # type: ignore[import-untyped]
 from .base import (
     DEFAULT_CHMOD,
     PidFileBase,
     PidFileAlreadyRunningError,
     PidFileConfigurationError,
+    PidFileError,
 )
 
 
 class PidFile(PidFileBase):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super(PidFile, self).__init__(*args, **kwargs)
         if self.allow_samepid:
             raise PidFileConfigurationError("Flag allow_samepid is not supported on non-POSIX systems")
@@ -21,7 +24,7 @@ class PidFile(PidFileBase):
         if self.uid >= 0 or self.gid >= 0:
             raise PidFileConfigurationError("chown is not supported on non-POSIX systems")
 
-    def _inner_check(self, fh):
+    def _inner_check(self, fh: TextIO) -> str:
         # Try to read from file to check if it is locked by the same process
         try:
             fh.seek(0)
@@ -33,17 +36,19 @@ class PidFile(PidFileBase):
             raise
         return super(PidFile, self)._inner_check(fh)
 
-    def _pid_exists(self, pid):
-        return psutil.pid_exists(pid)
+    def _pid_exists(self, pid: int) -> bool:
+        return bool(psutil.pid_exists(pid))
 
-    def _flock(self, fileno):
-        msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+    def _flock(self, fileno: int) -> None:
+        if not self.fh:
+            raise PidFileError("Cannot lock pid file because file handle is not set")
+        msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1) # type: ignore
         # Try to read from file to check if it is actually locked
         self.fh.seek(0)
         self.fh.read(1)
 
-    def _chmod(self):
+    def _chmod(self) -> None:
         pass
 
-    def _chown(self):
+    def _chown(self) -> None:
         pass

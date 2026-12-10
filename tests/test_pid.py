@@ -1,5 +1,6 @@
 import os
 import os.path
+import stat
 import sys
 import errno
 import signal
@@ -35,6 +36,7 @@ def test_pid_class():
     pidfile = pid.PidFile()
     pidfile.create()
     pidfile.close()
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -42,12 +44,14 @@ def test_pid_context_manager():
     with pid.PidFile() as pidfile:
         pass
 
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_pid():
     with pid.PidFile() as pidfile:
+        assert pidfile.filename is not None
         pidnr = int(open(pidfile.filename, "r").readline().strip())
         assert pidnr == os.getpid(), "%s != %s" % (pidnr, os.getpid())
     assert not os.path.exists(pidfile.filename)
@@ -56,9 +60,11 @@ def test_pid_pid():
 @pytest.mark.skipif(sys.platform != "win32", reason="only runs on windows")
 def test_pid_pid_win32():
     def read_pidfile_data():
+        assert pidfile.filename is not None
         return open(pidfile.filename, "r").readline().strip()
 
     with pid.PidFile() as pidfile:
+        assert pidfile.filename is not None
         # Reading from a locked file on Windows raises IOError(13, Access denied),
         # which we catch with raising_windows_io_error()
         with raising_windows_io_error():
@@ -69,11 +75,13 @@ def test_pid_pid_win32():
 def test_pid_custom_name():
     with pid.PidFile(pidname="testpidfile") as pidfile:
         pass
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
 def test_pid_enforce_dotpid_postfix():
     with pid.PidFile(pidname="testpidfile", enforce_dotpid_postfix=False) as pidfile:
+        assert pidfile.filename is not None
         assert not pidfile.filename.endswith(".pid")
     assert not os.path.exists(pidfile.filename)
 
@@ -81,12 +89,14 @@ def test_pid_enforce_dotpid_postfix():
 def test_pid_force_tmpdir():
     with pid.PidFile(force_tmpdir=True) as pidfile:
         pass
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
 def test_pid_custom_dir():
     with pid.PidFile(piddir=os.path.join(pid.DEFAULT_PID_DIR, "testpidfile.dir")) as pidfile:
         pass
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -104,6 +114,7 @@ def test_pid_no_term_signal():
     signal.signal(signal.SIGTERM, _noop)
     with pid.PidFile(register_term_signal_handler=False) as pidfile:
         assert signal.getsignal(signal.SIGTERM) is _noop
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -114,6 +125,7 @@ def test_pid_term_signal():
     signal.signal(signal.SIGTERM, _noop)
     with pid.PidFile(register_term_signal_handler=True) as pidfile:
         assert signal.getsignal(signal.SIGTERM) is not _noop
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -128,6 +140,7 @@ def test_pid_force_register_term_signal_handler():
     assert signal.getsignal(signal.SIGTERM) is _custom_signal_func
     with pid.PidFile(register_term_signal_handler=True) as pidfile:
         assert signal.getsignal(signal.SIGTERM) is not _custom_signal_func
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -139,6 +152,7 @@ def test_pid_supply_term_signal_handler():
 
     with pid.PidFile(register_term_signal_handler=_noop) as pidfile:
         assert signal.getsignal(signal.SIGTERM) is _noop
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -146,6 +160,7 @@ def test_pid_supply_term_signal_handler():
 def test_pid_chmod():
     with pid.PidFile(chmod=0o600) as pidfile:
         pass
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -158,6 +173,8 @@ def test_pid_chmod_win32():
 
 def test_pid_already_locked():
     with pid.PidFile() as _pid:
+        assert _pid.filename is not None
+
         with pytest.raises(pid.PidFileAlreadyLockedError):
             with pid.PidFile():
                 pass
@@ -167,6 +184,8 @@ def test_pid_already_locked():
 
 def test_pid_already_locked_custom_name():
     with pid.PidFile(pidname="testpidfile") as _pid:
+        assert _pid.filename is not None
+
         with pytest.raises(pid.PidFileAlreadyLockedError):
             with pid.PidFile(pidname="testpidfile"):
                 pass
@@ -178,6 +197,7 @@ def test_pid_already_locked_multi_process():
     pidname = "test_pid_already_locked_multi_process"
     piddir = pid.DEFAULT_PID_DIR
     with pid.PidFile(pidname=pidname, piddir=piddir) as _pid:
+        assert _pid.filename is not None
         s = """
 import sys, pid
 try:
@@ -194,6 +214,7 @@ except pid.PidFileAlreadyLockedError:
 
 def test_pid_two_locks_multi_process():
     with pid.PidFile() as _pid:
+        assert _pid.filename is not None
         s = """
 import os, pid
 with pid.PidFile("pytest2", piddir="%s") as _pid:
@@ -208,6 +229,7 @@ assert not os.path.exists(_pid.filename)
 
 def test_pid_already_running():
     with pid.PidFile(lock_pidfile=False) as _pid:
+        assert _pid.filename is not None
         with pytest.raises(pid.PidFileAlreadyRunningError):
             with pid.PidFile(lock_pidfile=False):
                 pass
@@ -217,6 +239,7 @@ def test_pid_already_running():
 
 def test_pid_already_running_custom_name():
     with pid.PidFile(lock_pidfile=False, pidname="testpidfile") as _pid:
+        assert _pid.filename is not None
         with pytest.raises(pid.PidFileAlreadyRunningError):
             with pid.PidFile(lock_pidfile=False, pidname="testpidfile"):
                 pass
@@ -226,6 +249,7 @@ def test_pid_already_running_custom_name():
 
 def test_pid_already_running_exception_has_pid_value():
     with pid.PidFile(lock_pidfile=False, pidname="testpidfile") as _pid:
+        assert _pid.filename is not None
         with pytest.raises(pid.PidFileAlreadyRunningError) as excinfo:
             with pid.PidFile(lock_pidfile=False, pidname="testpidfile"):
                 pass
@@ -262,10 +286,13 @@ def test_pid_decorator_already_locked():
 def test_pid_already_closed():
     pidfile = pid.PidFile()
     pidfile.create()
+    assert pidfile.fh is not None
+
     try:
         pidfile.fh.close()
     finally:
         pidfile.close()
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -277,6 +304,7 @@ def test_pid_multiplecreate():
             pidfile.create()
     finally:
         pidfile.close()
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -285,6 +313,7 @@ def test_pid_gid():
     gid = os.getgid()
     with pid.PidFile(gid=gid) as pidfile:
         pass
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -299,6 +328,8 @@ def test_pid_gid_win32():
 def test_pid_check_const_empty():
     pidfile = pid.PidFile()
     pidfile.setup()
+    assert pidfile.filename is not None
+
     try:
         with open(pidfile.filename, "w") as f:
             f.write("\n")
@@ -317,6 +348,7 @@ def test_pid_check_const_samepid():
     def check_const_samepid():
         with pid.PidFile(allow_samepid=True) as pidfile:
             assert pidfile.check() == pid.PID_CHECK_SAMEPID
+            assert pidfile.filename is not None
         assert not os.path.exists(pidfile.filename)
 
     if sys.platform != "win32":
@@ -329,6 +361,7 @@ def test_pid_check_const_samepid():
 def test_pid_check_const_notrunning():
     def check_const_notrunning():
         with pid.PidFile() as pidfile:
+            assert pidfile.filename is not None
             with open(pidfile.filename, "w") as f:
                 # hope this does not clash
                 f.write("999999999\n")
@@ -348,6 +381,7 @@ def test_pid_check_already_running():
         pidfile2 = pid.PidFile()
         with pytest.raises(pid.PidFileAlreadyRunningError):
             pidfile2.check()
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -363,6 +397,7 @@ def test_pid_check_samepid_with_blocks():
             with pidfile:
                 pass
 
+        assert pidfile.filename is not None
         assert not os.path.exists(pidfile.filename)
 
     if sys.platform != "win32":
@@ -388,6 +423,7 @@ def test_pid_check_samepid():
         finally:
             pidfile.close()
 
+        assert pidfile.filename is not None
         assert not os.path.exists(pidfile.filename)
 
     if sys.platform != "win32":
@@ -416,6 +452,8 @@ def test_pid_raises_already_running_when_samepid_and_two_different_pids(mock_get
         pidfile_proc1.close()
         pidfile_proc2.close()
 
+    assert pidfile_proc1.filename is not None
+    assert pidfile_proc2.filename is not None
     assert not os.path.exists(pidfile_proc1.filename)
     assert not os.path.exists(pidfile_proc2.filename)
 
@@ -426,6 +464,7 @@ def test_pid_default_term_signal():
     with pid.PidFile() as pidfile:
         assert callable(signal.getsignal(signal.SIGTERM)) is True
 
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -435,6 +474,7 @@ def test_pid_ignore_term_signal():
     with pid.PidFile() as pidfile:
         assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
 
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -447,6 +487,7 @@ def test_pid_custom_term_signal():
     with pid.PidFile() as pidfile:
         assert signal.getsignal(signal.SIGTERM) == _noop
 
+    assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
@@ -465,13 +506,16 @@ def test_double_close_race_condition():
 
     try:
         pidfile1.create()
+        assert pidfile1.filename is not None
         assert os.path.exists(pidfile1.filename)
     finally:
         pidfile1.close()
+        assert pidfile1.filename is not None
         assert not os.path.exists(pidfile1.filename)
 
     try:
         pidfile2.create()
+        assert pidfile2.filename is not None
         assert os.path.exists(pidfile2.filename)
 
         # simulate calling atexit in process of pidfile1
@@ -591,6 +635,7 @@ def test_pid_symlink_planted_after_setup_is_refused():
 
     pidfile = pid.PidFile(pidname="symlinked", piddir=piddir)
     pidfile.setup()
+    assert pidfile.filename is not None
     os.symlink(victim, pidfile.filename)
 
     with pytest.raises(pid.PidFileError):
@@ -610,6 +655,7 @@ def test_pid_stale_pidfile_is_reusable():
         fh.write("99999\n")
 
     with pid.PidFile(pidname="stale", piddir=piddir) as pidfile:
+        assert pidfile.filename is not None
         assert int(open(pidfile.filename, "r").read().strip()) == os.getpid()
 
 
@@ -618,6 +664,7 @@ def test_pid_default_chmod_is_applied():
     # The file is created 0o600 and only widened by the explicit chmod, so
     # the documented default must still end up being applied.
     with pid.PidFile(piddir=tempfile.mkdtemp()) as pidfile:
+        assert pidfile.filename is not None
         assert oct(os.stat(pidfile.filename).st_mode & 0o777) == oct(0o644)
 
 
@@ -629,6 +676,7 @@ def test_pid_symlinked_piddir_still_works():
     os.symlink(realdir, piddir)
 
     with pid.PidFile(pidname="linked", piddir=piddir) as pidfile:
+        assert pidfile.filename is not None
         assert os.path.isfile(pidfile.filename)
         # realpath both sides, macOS resolves /var to /private/var
         assert os.path.realpath(pidfile.filename) == os.path.realpath(os.path.join(realdir, "linked.pid"))
@@ -662,6 +710,7 @@ def test_pid_piddir_autocreated_in_private_dir_works():
     piddir = os.path.join(base, "myapp")
 
     with pid.PidFile(pidname="svc", piddir=piddir) as pidfile:
+        assert pidfile.filename is not None
         assert os.path.isdir(piddir)
         assert open(pidfile.filename, "r").read().strip() == str(os.getpid())
 
@@ -675,6 +724,7 @@ def test_pid_piddir_makedirs_race_existing_dir_is_accepted():
     os.mkdir(piddir)
 
     with pid.PidFile(pidname="svc", piddir=piddir) as pidfile:
+        assert pidfile.filename is not None
         assert os.path.isfile(pidfile.filename)
 
 
@@ -689,6 +739,7 @@ def test_pid_chained_symlinked_piddir_works():
     os.symlink(os.path.join(base, "b"), os.path.join(base, "a"))
 
     with pid.PidFile(pidname="svc", piddir=os.path.join(base, "a")) as pidfile:
+        assert pidfile.filename is not None
         assert os.path.realpath(pidfile.filename) == os.path.realpath(os.path.join(real, "svc.pid"))
 
 
@@ -706,6 +757,7 @@ def test_pid_parent_traversal_inside_piddir_works():
     os.mkdir(os.path.join(piddir, "sub"))
 
     with pid.PidFile(pidname="sub/../svc", piddir=piddir) as pidfile:
+        assert pidfile.filename is not None
         assert os.path.realpath(pidfile.filename) == os.path.realpath(os.path.join(piddir, "svc.pid"))
 
 
@@ -718,17 +770,13 @@ def test_pid_symlink_refusals_are_pidfileerror():
     with open(victim, "w") as fh:
         fh.write("99999\n")
 
-    cases = []
-
     os.symlink(victim, os.path.join(piddir, "final.pid"))
-    cases.append(dict(pidname="final", piddir=piddir))
+    with pytest.raises(pid.PidFileError):
+        pid.PidFile(pidname="final", piddir=piddir).create()
 
     os.symlink(outside, os.path.join(piddir, "mid"))
-    cases.append(dict(pidname="mid/victim", piddir=piddir))
-
-    for kwargs in cases:
-        with pytest.raises(pid.PidFileError):
-            pid.PidFile(**kwargs).create()
+    with pytest.raises(pid.PidFileError):
+        pid.PidFile(pidname="mid/victim", piddir=piddir).create()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
@@ -737,28 +785,26 @@ def test_pid_symlink_trust_predicate():
     # unprivileged user, so assert the trust decisions directly.
     from pid.base import _symlink_is_trusted
 
-    class FakeStat(object):
-        def __init__(self, uid, mode):
-            self.st_uid = uid
-            self.st_mode = mode
+    def _make_stat(uid: int, mode: int) -> os.stat_result:
+        return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
 
     me = os.geteuid()
     attacker = 65534
-    sticky = 0o1777
-    world_w = 0o777
-    root_owned = 0o755
+    sticky = stat.S_IFDIR | 0o1777
+    world_w = stat.S_IFLNK | 0o777
+    root_owned = stat.S_IFDIR | 0o755
 
     # /var/run -> /run style: root owns the link and the parent.
-    assert _symlink_is_trusted(FakeStat(0, 0o777), FakeStat(0, root_owned)) is True
+    assert _symlink_is_trusted(_make_stat(0, world_w), _make_stat(0, root_owned)) is True
     # We own the link, parent is ours: nothing foreign could have planted it.
-    assert _symlink_is_trusted(FakeStat(me, 0o777), FakeStat(me, world_w)) is True
+    assert _symlink_is_trusted(_make_stat(me, world_w), _make_stat(me, stat.S_IFDIR | 0o777)) is True
     # Attacker owns the link: never trusted, even in a sticky directory.
-    assert _symlink_is_trusted(FakeStat(attacker, 0o777), FakeStat(0, sticky)) is False
+    assert _symlink_is_trusted(_make_stat(attacker, world_w), _make_stat(0, sticky)) is False
     # Foreign parent without the sticky bit means the attacker could have
     # created or replaced the entry.
-    assert _symlink_is_trusted(FakeStat(me, 0o777), FakeStat(attacker, world_w)) is False
+    assert _symlink_is_trusted(_make_stat(me, world_w), _make_stat(attacker, stat.S_IFDIR | 0o777)) is False
     # Foreign parent with the sticky bit protects our existing entry.
-    assert _symlink_is_trusted(FakeStat(me, 0o777), FakeStat(attacker, sticky)) is True
+    assert _symlink_is_trusted(_make_stat(me, world_w), _make_stat(attacker, sticky)) is True
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
