@@ -63,8 +63,8 @@ def determine_pid_directory() -> str:
         uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()  # pylint: disable=no-member
 
         paths = [
-            "/run/user/%s/" % uid,
-            "/var/run/user/%s/" % uid,
+            f"/run/user/{uid}/",
+            f"/var/run/user/{uid}/",
             "/run/",
             "/var/run/",
         ]

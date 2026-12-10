@@ -150,9 +150,10 @@ class PidFileBase(ContextDecorator):
         pidname = self.pidname
         piddir = self.piddir
         if pidname is None:
-            pidname = "%s.pid" % os.path.basename(sys.argv[0])
+            argv_basename = os.path.basename(sys.argv[0])
+            pidname = f"{argv_basename}.pid"
         if self.enforce_dotpid_postfix and not pidname.endswith(".pid"):
-            pidname = "%s.pid" % pidname
+            pidname = f"{pidname}.pid"
         if piddir is None:
             if os.path.isdir(DEFAULT_PID_DIR) and self.force_tmpdir is False:
                 piddir = DEFAULT_PID_DIR
@@ -184,18 +185,18 @@ class PidFileBase(ContextDecorator):
             parent_st = lstat_or_none(os.path.dirname(os.path.abspath(piddir)))
             if parent_st is None or not _symlink_is_trusted(st, parent_st):
                 raise PidFileError(
-                    "Refusing to use pid file directory '%s' because it is an untrusted symbolic link" % piddir)
+                    f"Refusing to use pid file directory '{piddir}' because it is an untrusted symbolic link")
             st = os.stat(piddir)
 
         if st is None or not stat.S_ISDIR(st.st_mode):
-            raise IOError("Pid file directory '%s' exists but is not a directory" % piddir)
+            raise IOError(f"Pid file directory '{piddir}' exists but is not a directory")
 
         filename = os.path.abspath(os.path.join(piddir, pidname))
 
         if not effective_access(piddir, os.R_OK):
-            raise IOError("Pid file directory '%s' cannot be read" % piddir)
+            raise IOError(f"Pid file directory '{piddir}' cannot be read")
         if not effective_access(piddir, os.W_OK | os.X_OK):
-            raise IOError("Pid file directory '%s' cannot be written to" % piddir)
+            raise IOError(f"Pid file directory '{piddir}' cannot be written to")
 
         # O_NOFOLLOW only protects the last path component, so make sure the
         # pid file was not redirected out of the pid directory by a symlinked
@@ -204,7 +205,7 @@ class PidFileBase(ContextDecorator):
         real_filename = os.path.realpath(filename)
         if not is_within_directory(real_filename, real_piddir):
             raise PidFileError(
-                "Pid file '%s' resolves outside of pid file directory '%s'" % (filename, piddir))
+                f"Pid file '{filename}' resolves outside of pid file directory '{piddir}'")
 
         return filename
 
@@ -221,8 +222,7 @@ class PidFileBase(ContextDecorator):
         # this racy check is the only protection we can offer.
         if not hasattr(os, "O_NOFOLLOW") and os.path.islink(self.filename):
             raise PidFileError(
-                "Refusing to use pid file '%s' for %s because it is a symbolic link"
-                % (self.filename, purpose))
+                f"Refusing to use pid file '{self.filename}' for {purpose} because it is a symbolic link")
 
         flags |= getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -233,8 +233,7 @@ class PidFileBase(ContextDecorator):
         except OSError as exc:
             if exc.errno in O_NOFOLLOW_ERRNOS:
                 raise PidFileError(
-                    "Refusing to use pid file '%s' for %s because it is a symbolic link"
-                    % (self.filename, purpose))
+                    f"Refusing to use pid file '{self.filename}' for {purpose} because it is a symbolic link")
             raise
 
         try:
@@ -286,7 +285,7 @@ class PidFileBase(ContextDecorator):
 
         try:
             if self._pid_exists(pid):
-                raise PidFileAlreadyRunningError("Program already running with pid: %d" % pid, pid=pid)
+                raise PidFileAlreadyRunningError(f"Program already running with pid: {pid}", pid=pid)
             else:
                 return PID_CHECK_NOTRUNNING
         except PidFileAlreadyRunningError:
@@ -311,20 +310,17 @@ class PidFileBase(ContextDecorator):
 
         if not stat.S_ISREG(st.st_mode):
             raise PidFileError(
-                "Refusing to use pid file '%s' for %s because it is not a regular file"
-                % (self.filename, purpose))
+                f"Refusing to use pid file '{self.filename}' for {purpose} because it is not a regular file")
 
         # A pre-existing pid file owned by somebody else is not ours to modify.
         if st.st_uid not in _trusted_uids():
             raise PidFileError(
-                "Refusing to use pid file '%s' for %s because it is owned by another user"
-                % (self.filename, purpose))
+                f"Refusing to use pid file '{self.filename}' for {purpose} because it is owned by another user")
 
         # st_nlink is not meaningful on platforms without hardlink semantics.
         if not self.allow_hardlink and getattr(st, "st_nlink", 1) != 1:
             raise PidFileError(
-                "Refusing to use pid file '%s' for %s because it is hard linked"
-                % (self.filename, purpose))
+                f"Refusing to use pid file '{self.filename}' for {purpose} because it is hard linked")
 
     def _flock(self, fileno: int) -> None:
         raise NotImplementedError()
@@ -376,7 +372,7 @@ class PidFileBase(ContextDecorator):
         self.fh.seek(0)
         self.fh.truncate()
         # pidfile must be composed of the pid number and a newline character
-        self.fh.write("%d\n" % self.pid)
+        self.fh.write(f"{self.pid}\n")
         self.fh.flush()
         self.fh.seek(0)
         self._need_cleanup = True

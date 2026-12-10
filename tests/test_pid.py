@@ -53,7 +53,7 @@ def test_pid_pid():
     with pid.PidFile() as pidfile:
         assert pidfile.filename is not None
         pidnr = int(open(pidfile.filename, "r").readline().strip())
-        assert pidnr == os.getpid(), "%s != %s" % (pidnr, os.getpid())
+        assert pidnr == os.getpid(), f"{pidnr} != {os.getpid()}"
     assert not os.path.exists(pidfile.filename)
 
 
@@ -198,14 +198,14 @@ def test_pid_already_locked_multi_process():
     piddir = pid.DEFAULT_PID_DIR
     with pid.PidFile(pidname=pidname, piddir=piddir) as _pid:
         assert _pid.filename is not None
-        s = """
+        s = f"""
 import sys, pid
 try:
-    with pid.PidFile(pidname="%s", piddir="%s"):
+    with pid.PidFile(pidname="{pidname}", piddir="{piddir}"):
         pass
 except pid.PidFileAlreadyLockedError:
     sys.exit(123)
-""" % (pidname, piddir)
+"""
         result = run([sys.executable, '-c', s])
         assert result.returncode == 123
         assert os.path.exists(_pid.filename)
@@ -215,12 +215,12 @@ except pid.PidFileAlreadyLockedError:
 def test_pid_two_locks_multi_process():
     with pid.PidFile() as _pid:
         assert _pid.filename is not None
-        s = """
+        s = f"""
 import os, pid
-with pid.PidFile("pytest2", piddir="%s") as _pid:
+with pid.PidFile("pytest2", piddir="{pid.DEFAULT_PID_DIR}") as _pid:
     assert os.path.exists(_pid.filename)
 assert not os.path.exists(_pid.filename)
-""" % pid.DEFAULT_PID_DIR
+"""
         result = run([sys.executable, '-c', s])
         assert result.returncode == 0
         assert os.path.exists(_pid.filename)
@@ -436,7 +436,7 @@ def test_pid_check_samepid():
 @pytest.mark.skipif(sys.platform == "win32", reason="test not supported on win32")
 @patch("os.getpid")
 @patch("os.kill")
-def test_pid_raises_already_running_when_samepid_and_two_different_pids(mock_getpid, mock_kill):
+def test_pid_raises_already_running_when_samepid_and_two_different_pids(mock_kill, mock_getpid):
     pidfile_proc1 = pid.PidFile()
     pidfile_proc2 = pid.PidFile(allow_samepid=True)
 
