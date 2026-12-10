@@ -12,6 +12,18 @@ PidFile class featuring:
 - chown
 - custom exceptions
 
+Symlink and hardlink protection
+-------------------------------
+
+The pid file is never followed through a symlink and is refused when it is a
+hard link, so a predictable pid file name in a shared directory cannot be used
+to redirect `chmod`, `truncate` or `write` at a file owned by somebody else.
+
+Callers that hardlink pid files on purpose can opt out with
+`PidFile(allow_hardlink=True)`. This only disables the hardlink check; the
+pid file is still refused when it is not a regular file or when it is owned by
+another user.
+
 Context Manager, Daemons and Logging
 ------------------------------------
 

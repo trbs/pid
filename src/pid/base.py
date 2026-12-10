@@ -83,7 +83,8 @@ class PidFileBase(ContextDecorator):
         "pid", "pidname", "piddir", "enforce_dotpid_postfix",
         "register_term_signal_handler", "register_atexit", "filename",
         "fh", "lock_pidfile", "chmod", "uid", "gid", "force_tmpdir",
-        "allow_samepid", "encoding", "_logger", "_is_setup", "_need_cleanup",
+        "allow_samepid", "allow_hardlink", "encoding", "_logger",
+        "_is_setup", "_need_cleanup",
     )
 
     def __init__(
@@ -99,6 +100,7 @@ class PidFileBase(ContextDecorator):
         gid: int = -1,
         force_tmpdir: bool = False,
         allow_samepid: bool = False,
+        allow_hardlink: bool = False,
         encoding: str = "utf-8",
     ):
         self.pidname = pidname
@@ -112,6 +114,7 @@ class PidFileBase(ContextDecorator):
         self.gid = gid
         self.force_tmpdir = force_tmpdir
         self.allow_samepid = allow_samepid
+        self.allow_hardlink = allow_hardlink
         self.encoding = encoding
 
         self.fh: TextIO | None = None
@@ -235,6 +238,14 @@ class PidFileBase(ContextDecorator):
             raise
 
         try:
+            self._validate_pidfile_fd(fd, purpose)
+        except BaseException:
+            # The descriptor is ours alone at this point, so close it before
+            # propagating the refusal.
+            os.close(fd)
+            raise
+
+        try:
             return open(fd, mode, encoding=self.encoding, closefd=True)
         except Exception:
             # os.fdopen() does not take ownership of the descriptor when it
@@ -284,6 +295,36 @@ class PidFileBase(ContextDecorator):
 
     def _pid_exists(self, pid: int) -> bool:
         raise NotImplementedError()
+
+    def _validate_pidfile_fd(self, fd: int, purpose: str) -> None:
+        """Refuse a pid file whose inode is not exclusively ours (CWE-59).
+
+        O_NOFOLLOW only stops the last path component from being a symlink. A
+        hardlink is not a symlink, so it passes that check while still resolving
+        to an inode somebody else can read and write. chmod, truncate and write
+        below would then operate on that inode, so validate the descriptor we
+        actually got before touching it.
+        """
+        if self.filename is None:
+            raise PidFileError("Cannot validate pid file because filename is not set")
+        st = os.fstat(fd)
+
+        if not stat.S_ISREG(st.st_mode):
+            raise PidFileError(
+                "Refusing to use pid file '%s' for %s because it is not a regular file"
+                % (self.filename, purpose))
+
+        # A pre-existing pid file owned by somebody else is not ours to modify.
+        if st.st_uid not in _trusted_uids():
+            raise PidFileError(
+                "Refusing to use pid file '%s' for %s because it is owned by another user"
+                % (self.filename, purpose))
+
+        # st_nlink is not meaningful on platforms without hardlink semantics.
+        if not self.allow_hardlink and getattr(st, "st_nlink", 1) != 1:
+            raise PidFileError(
+                "Refusing to use pid file '%s' for %s because it is hard linked"
+                % (self.filename, purpose))
 
     def _flock(self, fileno: int) -> None:
         raise NotImplementedError()

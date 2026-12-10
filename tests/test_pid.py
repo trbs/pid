@@ -646,6 +646,99 @@ def test_pid_symlink_planted_after_setup_is_refused():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_hardlink_pidfile_is_refused():
+    # O_NOFOLLOW only stops symlinks. A hardlink is not one, so it passes that
+    # check while still resolving to an inode the attacker can read and write,
+    # which create() would then chmod, truncate and overwrite.
+    piddir = tempfile.mkdtemp()
+    victim = os.path.join(piddir, "victim")
+    with open(victim, "w") as fh:
+        fh.write("99999\n")
+    os.chmod(victim, 0o600)
+
+    pidfile = pid.PidFile(pidname="hardlinked", piddir=piddir)
+    os.link(victim, pidfile._make_filename())
+
+    with pytest.raises(pid.PidFileError):
+        pidfile.create()
+
+    # neither the mode was relaxed nor the content destroyed
+    assert oct(os.stat(victim).st_mode & 0o777) == oct(0o600)
+    assert open(victim, "r").read() == "99999\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_hardlink_pidfile_check_is_refused():
+    # check() is public and must not read through a hardlink either.
+    piddir = tempfile.mkdtemp()
+    victim = os.path.join(piddir, "victim")
+    with open(victim, "w") as fh:
+        fh.write("99999\n")
+    os.chmod(victim, 0o600)
+
+    pidfile = pid.PidFile(pidname="hardlinked", piddir=piddir)
+    os.link(victim, pidfile._make_filename())
+
+    with pytest.raises(pid.PidFileError):
+        pidfile.check()
+
+    assert open(victim, "r").read() == "99999\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_hardlink_planted_after_setup_is_refused():
+    # Closing the TOCTOU window: the hardlink is planted after the filename has
+    # been resolved, so only the descriptor check can catch it.
+    piddir = tempfile.mkdtemp()
+    victim = os.path.join(piddir, "victim")
+    with open(victim, "w") as fh:
+        fh.write("")
+    os.chmod(victim, 0o600)
+
+    pidfile = pid.PidFile(pidname="hardlinked", piddir=piddir)
+    pidfile.setup()
+    assert pidfile.filename is not None
+    os.link(victim, pidfile.filename)
+
+    with pytest.raises(pid.PidFileError):
+        pidfile.create()
+
+    assert oct(os.stat(victim).st_mode & 0o777) == oct(0o600)
+    assert os.path.getsize(victim) == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_hardlink_opt_out():
+    # Deliberate opt-out for callers that hardlink pidfiles on purpose. It is
+    # off by default and weakens the protection, which the docs must state.
+    piddir = tempfile.mkdtemp()
+    victim = os.path.join(piddir, "victim")
+    with open(victim, "w") as fh:
+        fh.write("99999\n")
+
+    pidfile = pid.PidFile(pidname="hardlinked", piddir=piddir, allow_hardlink=True)
+    os.link(victim, pidfile._make_filename())
+
+    with pidfile:
+        assert pidfile.filename is not None
+        assert open(pidfile.filename, "r").read().strip() == str(os.getpid())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_hardlink_refusal_is_pidfileerror():
+    # The hardlink refusal must share the catchable exception type of the
+    # other symlink refusals.
+    piddir = tempfile.mkdtemp()
+    victim = os.path.join(piddir, "victim")
+    with open(victim, "w") as fh:
+        fh.write("99999\n")
+    os.link(victim, os.path.join(piddir, "final.pid"))
+
+    with pytest.raises(pid.PidFileError):
+        pid.PidFile(pidname="final", piddir=piddir).create()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_stale_pidfile_is_reusable():
     # Guard against adding O_EXCL: taking over a stale pidfile left behind by
     # a crashed run is the core feature of this library.
