@@ -10,3 +10,6 @@ dist/
 .idea
 .eggs
 venv
+.venv
+uv.lock
+.python-version

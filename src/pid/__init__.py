@@ -1,4 +1,5 @@
 import sys
+import importlib.metadata
 from .base import (
     DEFAULT_PID_DIR,
     PID_CHECK_EMPTY,
@@ -17,7 +18,13 @@ if sys.platform == "win32":
 else:
     from .posix import PidFile  # NOQA
 
-__version__ = "3.0.5"
+try:
+    __version__ = importlib.metadata.version("pid")
+except importlib.metadata.PackageNotFoundError:
+    # Not installed (e.g. running from a bare source checkout): fall back so
+    # the public pid.__version__ attribute keeps working.
+    __version__ = "0.0.0.dev0"
+
 __all__ = [
     '__version__',
     'DEFAULT_PID_DIR',

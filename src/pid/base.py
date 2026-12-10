@@ -6,6 +6,7 @@ import signal
 import logging
 import stat
 import tempfile
+from contextlib import ContextDecorator
 from .utils import (
     determine_pid_directory,
     effective_access,
@@ -13,10 +14,6 @@ from .utils import (
     lstat_or_none,
     nofollow_errnos,
 )
-try:
-    from contextlib import ContextDecorator as BaseObject
-except ImportError:
-    BaseObject = object
 
 
 DEFAULT_PID_DIR = determine_pid_directory()
@@ -78,7 +75,7 @@ class PidFileAlreadyLockedError(PidFileError):
     pass
 
 
-class PidFileBase(BaseObject):
+class PidFileBase(ContextDecorator):
     __slots__ = (
         "pid", "pidname", "piddir", "enforce_dotpid_postfix",
         "register_term_signal_handler", "register_atexit", "filename",

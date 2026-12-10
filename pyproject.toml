@@ -1,0 +1,52 @@
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "pid"
+version = "4.0.0"
+description = "Pidfile featuring stale detection and file-locking, can also be used as context-manager or decorator"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+keywords = ["pid", "pidfile", "context manager", "decorator"]
+authors = [{ name = "Trbs", email = "trbs@trbs.net" }]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: PyPy",
+]
+dependencies = ["psutil>=5.4.8; sys_platform == 'win32'"]
+
+[project.optional-dependencies]
+tests = ["pytest", "pytest-cov"]
+
+# Development-only tooling (PEP 735). Installed by `uv sync` automatically and
+# never published as a requirement of the distribution.
+[dependency-groups]
+dev = ["ruff"]
+
+[project.urls]
+Homepage = "https://github.com/trbs/pid/"
+
+[tool.uv.build-backend]
+# uv_build includes are anchored globs; a bare `tests` matches nothing, so the
+# directory needs the `/**` suffix to ship its contents in the sdist.
+source-include = ["tests/**", "CHANGELOG", "AUTHORS"]
+
+[tool.ruff]
+line-length = 1000
+
+[tool.ruff.lint]
+# Match the previous flake8 configuration: pycodestyle + pyflakes, with the
+# line length warning disabled. Ruff's own default selection is much broader
+# and would flag pre-existing style throughout the codebase.
+select = ["E", "F", "W"]
+ignore = ["E501"]

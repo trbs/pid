@@ -6,16 +6,8 @@ import signal
 import tempfile
 import pytest
 from contextlib import contextmanager
-try:
-    from unittest.mock import patch
-except ImportError:
-    from mock import patch
-
-try:
-    from subprocess import run
-except ImportError:
-    # python2 support
-    from subprocess import call as run
+from subprocess import run
+from unittest.mock import patch
 
 import pid
 
@@ -67,14 +59,10 @@ def test_pid_pid_win32():
         return open(pidfile.filename, "r").readline().strip()
 
     with pid.PidFile() as pidfile:
-        # On windows Python2 opens a file but reads an empty line from it
-        # Python3 throws IOError(13, Access denied) instead, which we are catching with raising_windows_io_error()
-        if sys.version_info.major < 3:
-            pidtext = read_pidfile_data()
-            assert pidtext == "", "Read '%s' from locked file on Windows with Python2" % (pidtext)
-        else:
-            with raising_windows_io_error():
-                pidtext = read_pidfile_data()
+        # Reading from a locked file on Windows raises IOError(13, Access denied),
+        # which we catch with raising_windows_io_error()
+        with raising_windows_io_error():
+            read_pidfile_data()
     assert not os.path.exists(pidfile.filename)
 
 
@@ -199,8 +187,7 @@ except pid.PidFileAlreadyLockedError:
     sys.exit(123)
 """ % (pidname, piddir)
         result = run([sys.executable, '-c', s])
-        returncode = result if isinstance(result, int) else result.returncode
-        assert returncode == 123
+        assert result.returncode == 123
         assert os.path.exists(_pid.filename)
     assert not os.path.exists(_pid.filename)
 
@@ -214,8 +201,7 @@ with pid.PidFile("pytest2", piddir="%s") as _pid:
 assert not os.path.exists(_pid.filename)
 """ % pid.DEFAULT_PID_DIR
         result = run([sys.executable, '-c', s])
-        returncode = result if isinstance(result, int) else result.returncode
-        assert returncode == 0
+        assert result.returncode == 0
         assert os.path.exists(_pid.filename)
     assert not os.path.exists(_pid.filename)
 
@@ -499,7 +485,6 @@ def test_double_close_race_condition():
     assert not os.path.exists(pidfile2.filename)
 
 
-@pytest.mark.skipif(sys.version_info < (3, 2), reason="requires python3.2 or higher")
 def test_pid_contextdecorator():
     @pid.PidFile()
     def test_decorator():
@@ -508,7 +493,6 @@ def test_pid_contextdecorator():
     test_decorator()
 
 
-@pytest.mark.skipif(sys.version_info < (3, 2), reason="requires python3.2 or higher")
 def test_pid_contextdecorator_already_locked():
     @pid.PidFile("testpiddecorator")
     def test_decorator():
@@ -521,7 +505,6 @@ def test_pid_contextdecorator_already_locked():
     test_decorator()
 
 
-@pytest.mark.skipif(sys.version_info < (3, 5), reason="requires python3.5 or higher")
 @patch("atexit.register", autospec=True)
 def test_register_atexit_false(mock_atexit_register):
     with pid.PidFile(register_atexit=False):
