@@ -109,7 +109,7 @@ This assumes a `logging.conf` file has been created, see e.g. [basic tutorial](h
 Decorator
 ---------
 
-PidFile can also be used a a decorator:
+PidFile can also be used as a decorator:
 
 ```python
 from pid.decorator import pidfile
@@ -121,6 +121,10 @@ def main():
 if __name__ == "__main__":
     main()
 ```
+
+The decorator has to be *called*, `@pidfile()` and not `@pidfile`. Arguments are
+forwarded to `PidFile`, so `@pidfile("worker")` is the same as
+`@pidfile(pidname="worker")`.
 
 Exception Order
 ---------------

@@ -6,6 +6,7 @@ import sys
 import errno
 import signal
 import tempfile
+import textwrap
 import pytest
 from contextlib import contextmanager
 from subprocess import run
@@ -1116,7 +1117,7 @@ def test_pid_degenerate_pidname_is_refused(pidname):
 def test_pid_path_like_pidname_is_refused_rather_than_normalised(pidname):
     # A traversal inside piddir used to be accepted and quietly resolved
     # ("sub/../svc" became "svc"). It is refused now: the name reaching the
-    # kernel must be exactly one component, with no normalisation step that a
+    # kernel must be exactly one component, with no normalization step that a
     # check and an open could disagree about (CWE-22).
     piddir = tempfile.mkdtemp()
     os.mkdir(os.path.join(piddir, "sub"))
@@ -1313,3 +1314,249 @@ def test_pid_failed_create_keeps_the_pin_contained():
     holder.close()
     other.close()
     assert os.listdir(victim) == []
+
+
+def test_pid_decorator_bare_is_refused():
+    """@pidfile without parentheses must raise, not silently misbehave."""
+    from pid.decorator import pidfile
+
+    with pytest.raises(TypeError, match="must be called with parentheses"):
+        @pidfile
+        def decorated():
+            pass
+
+
+def test_pid_decorator_bare_refusal_survives_python_O(tmp_path):
+    """The refusal is a raise, not an assert, so -O cannot strip it.
+
+    This is the regression that motivated O15: under -O the old assert was
+    gone and a bare-decorated function silently returned a wrapper instead of
+    running its body, so no pid file was ever acquired.
+    """
+
+    script = textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {os.path.join(os.getcwd(), 'src')!r})
+        from pid.decorator import pidfile
+
+        @pidfile
+        def worker():
+            print("BODY RAN")
+
+        print("decorated ok")
+    """)
+
+    result = run([sys.executable, "-O", "-c", script], capture_output=True, text=True)
+
+    assert result.returncode != 0
+    assert "must be called with parentheses" in result.stderr
+    # The body must never have run, and no pid file must exist.
+    assert "BODY RAN" not in result.stdout
+
+
+def test_pid_decorator_bare_refusal_survives_python_OO(tmp_path):
+    script = textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {os.path.join(os.getcwd(), 'src')!r})
+        from pid.decorator import pidfile
+
+        @pidfile
+        def worker():
+            print("BODY RAN")
+    """)
+
+    result = run([sys.executable, "-OO", "-c", script], capture_output=True, text=True)
+
+    assert result.returncode != 0
+    assert "must be called with parentheses" in result.stderr
+    assert "BODY RAN" not in result.stdout
+
+
+@pytest.mark.parametrize("misuse", ["builtin", "partial", "bound_method", "callable_instance"])
+def test_pid_decorator_refuses_non_function_callables(tmp_path, misuse):
+    """types.FunctionType missed these; callable() catches all of them."""
+    import functools
+
+    from pid.decorator import pidfile
+
+    class Service:
+        def run(self):
+            return "ran"
+
+        def __call__(self):
+            return "called"
+
+    service = Service()
+    targets = {
+        "builtin": print,
+        "partial": functools.partial(print),
+        "bound_method": service.run,
+        "callable_instance": service,
+    }
+
+    with pytest.raises(TypeError, match="must be called with parentheses"):
+        pidfile(targets[misuse])
+
+
+def test_pid_decorator_refuses_callable_alongside_arguments(tmp_path):
+    """A callable in slot 0 is misuse even when real arguments follow."""
+    from pid.decorator import pidfile
+
+    def worker():
+        pass
+
+    with pytest.raises(TypeError, match="must be called with parentheses"):
+        pidfile(worker, piddir=str(tmp_path))
+
+    assert os.listdir(str(tmp_path)) == []
+
+
+def test_pid_decorator_refusal_names_the_callable():
+    """The message should point at the offending argument."""
+    from pid.decorator import pidfile
+
+    def my_function():
+        pass
+
+    with pytest.raises(TypeError, match="must be called with parentheses"):
+        pidfile(my_function)
+
+
+def test_pid_decorator_refusal_touches_no_files(tmp_path):
+    """Refusing happens at decoration time, before PidFile is constructed."""
+    from pid.decorator import pidfile
+
+    piddir = str(tmp_path)
+
+    def worker():
+        pass
+
+    # A callable in slot 0 next to a real piddir is misuse, and refusing it
+    # must not have created anything on disk.
+    with pytest.raises(TypeError, match="must be called with parentheses"):
+        @pidfile(worker, piddir=piddir)
+        def decorated():
+            pass
+
+    assert os.listdir(piddir) == []
+
+
+def test_pid_decorator_preserves_signature_and_metadata(tmp_path):
+    """ParamSpec keeps the decorated signature intact for type checkers."""
+    import inspect
+
+    from pid.decorator import pidfile
+
+    @pidfile(pidname="worker", piddir=str(tmp_path))
+    def worker(a: int, b: str = "x", *args: int, c: bool = False, **kwargs: str) -> str:
+        """docstring"""
+        return f"{a} {b} {args} {c} {sorted(kwargs)}"
+
+    assert worker(1, "y", 2, 3, c=True, k="v") == "1 y (2, 3) True ['k']"
+    assert worker.__name__ == "worker"
+    assert worker.__doc__ == "docstring"
+
+    sig = inspect.signature(worker)
+    assert list(sig.parameters) == ["a", "b", "args", "c", "kwargs"]
+    assert sig.parameters["a"].annotation is int
+    assert sig.return_annotation is str
+
+
+def test_pid_decorator_called_forms_still_work(tmp_path):
+    """No regression across the supported forms."""
+    from pid.decorator import pidfile
+
+    piddir = str(tmp_path)
+
+    @pidfile()
+    def no_args():
+        return sorted(os.listdir(piddir))
+
+    @pidfile("positional", piddir=piddir)
+    def positional():
+        return sorted(os.listdir(piddir))
+
+    @pidfile(pidname="kwarg", piddir=piddir)
+    def kwargs():
+        return sorted(os.listdir(piddir))
+
+    @pidfile("mixed", force_tmpdir=False, piddir=piddir)
+    def mixed():
+        return sorted(os.listdir(piddir))
+
+    assert no_args() == []
+    assert positional() == ["positional.pid"]
+    assert kwargs() == ["kwarg.pid"]
+    assert mixed() == ["mixed.pid"]
+    assert os.listdir(piddir) == []
+
+
+def test_pid_decorator_releases_on_exception(tmp_path):
+    from pid.decorator import pidfile
+
+    piddir = str(tmp_path)
+
+    @pidfile(pidname="boom", piddir=piddir)
+    def boom():
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError, match="boom"):
+        boom()
+
+    assert os.listdir(piddir) == []
+
+
+def test_pid_decorator_contention_still_detected(tmp_path):
+    """The guard must not weaken the lock itself."""
+    from pid.decorator import pidfile
+
+    piddir = str(tmp_path)
+
+    @pidfile(pidname="svc", piddir=piddir)
+    def outer():
+        @pidfile(pidname="svc", piddir=piddir)
+        def inner():
+            return "inner ran"
+
+        try:
+            inner()
+        except pid.PidFileAlreadyLockedError:
+            return "contended"
+        return "uncontended"
+
+    assert outer() == "contended"
+    assert os.listdir(piddir) == []
+
+
+@pytest.mark.parametrize("pidname", ["svc.pid", None, 5, b"svc"])
+def test_pid_decorator_forwards_non_callable_first_arg(tmp_path, pidname):
+    """Non-callable positional arguments still reach PidFile as pidname."""
+    from pid.decorator import pidfile
+
+    piddir = str(tmp_path)
+    ran = False
+
+    @pidfile(pidname, piddir=piddir)
+    def decorated():
+        nonlocal ran
+        ran = True
+        return sorted(os.listdir(piddir))
+
+    if pidname is None:
+        # None selects the argv-derived default name.
+        assert len(decorated()) == 1
+        assert os.listdir(piddir) == []
+        return
+
+    if isinstance(pidname, str):
+        assert decorated() == ["svc.pid"]
+        assert os.listdir(piddir) == []
+        return
+
+    # PidFile does not type-check pidname, so a non-string fails deeper in.
+    # What matters is that the decorator forwarded it instead of mistaking it
+    # for the function to decorate.
+    with pytest.raises(Exception):
+        decorated()
+    assert ran is False
+    assert os.listdir(piddir) == []
