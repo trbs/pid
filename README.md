@@ -215,3 +215,11 @@ Changes in version 2.0.0 and going forward:
   handler which triggers the atexit registered functions for cleanup
   will override the default SIGTERM handler. If a prior signal handler
   has been configured, then it will not be overridden.
+
+- Cleanup also happens when the `PidFile` instance is destroyed, so a
+  pidfile that is never explicitly closed does not hold on to the
+  descriptor pinned to the pid directory. To make that possible the
+  `atexit` handler refers to the instance weakly, which means the
+  instance must not be relied upon to stay alive until exit. Passing
+  `register_atexit=False` skips the exit handler, but resources are
+  still released when the instance is destroyed.

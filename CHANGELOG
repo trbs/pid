@@ -29,7 +29,12 @@ Changelog
    (CWE-20, CWE-209).
 - Ownership of the pid file is enforced and can raise `PidFilePermissionError`.
    This can be relaxed for reading a pid file published in a shared directory by
-   another user is available on request with `PidFile(allow_foreign_owner=True)`.
+   another user with `PidFile(allow_foreign_owner=True)`.
+- An abandoned `PidFile` no longer leaks the descriptor pinned to the pid
+   directory (CWE-775). `atexit` now refers to the instance weakly to avoid
+   creating a reference cycle and resources are released when the instance is
+   destroyed. This covers throwaway usage such as `PidFile(...).check()` or an
+   explicit `del pidfile`.
 
 3.0.5
 -----

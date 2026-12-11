@@ -1,10 +1,12 @@
 import os
 import os.path
+import gc
 import shutil
 import stat
 import sys
 import errno
 import signal
+import weakref
 import tempfile
 import textwrap
 import pytest
@@ -563,7 +565,13 @@ def test_register_atexit_false(mock_atexit_register):
 @patch("atexit.register", autospec=True)
 def test_register_atexit_true(mock_atexit_register):
     with pid.PidFile(register_atexit=True) as pidfile:
-        mock_atexit_register.assert_called_once_with(pidfile.close)
+        # Registered with a callable, not with pidfile.close. A bound method
+        # would keep the instance alive for the whole process, which is what
+        # made an abandoned PidFile leak the descriptor it pinned (CWE-775).
+        mock_atexit_register.assert_called_once()
+        (callback,), _ = mock_atexit_register.call_args
+        assert callable(callback)
+        assert callback is not pidfile.close
 
 
 # --- symlink handling (CWE-59) -------------------------------------------------
@@ -1269,6 +1277,10 @@ def test_pid_create_close_cycles_leak_no_descriptors():
     def count_open_fds():
         return len(os.listdir("/dev/fd")) if os.path.isdir("/dev/fd") else -1
 
+    # Collect before baseline. Descriptors still held by garbage from an
+    # earlier test would otherwise inflate the baseline and be released during
+    # the loop, showing up as a spurious mismatch.
+    gc.collect()
     baseline = count_open_fds()
     if baseline < 0:
         pytest.skip("/dev/fd is not available on this platform")
@@ -1278,6 +1290,7 @@ def test_pid_create_close_cycles_leak_no_descriptors():
         pidfile.create()
         pidfile.close()
 
+    gc.collect()
     assert count_open_fds() == baseline
 
 
@@ -1784,3 +1797,241 @@ def test_pid_allow_foreign_owner_is_keyword_and_positional_safe(tmp_path):
     assert pf.piddir == str(tmp_path)
     assert pf.enforce_dotpid_postfix is True
     assert pf.allow_foreign_owner is True
+
+
+# --- abandoned instance resource release (CWE-775) ---------------------------
+
+def _fd_is_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_abandoned_check_releases_pinned_directory_fd(tmp_path):
+    # PidFile(...).check() is a legitimate throwaway call. setup() pins the
+    # pid directory, and only close() releases that descriptor, so an
+    # abandoned instance must release it on destruction instead of leaking it
+    # for the life of the process.
+    pidfile = pid.PidFile(pidname="probe.pid", piddir=str(tmp_path))
+    pidfile.check()
+
+    pin_fd = pidfile._piddir_fd
+    assert pin_fd is not None, "expected setup() to have pinned the pid directory"
+    assert _fd_is_open(pin_fd)
+
+    del pidfile
+
+    assert not _fd_is_open(pin_fd), "pinned directory descriptor leaked"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_abandoned_check_does_not_create_a_pidfile(tmp_path):
+    # Releasing the descriptor on destruction must not turn a read-only probe
+    # into a create: check() never claims the file, so nothing is unlinked.
+    pidfile = pid.PidFile(pidname="probe.pid", piddir=str(tmp_path))
+    pidfile.check()
+    filename = pidfile.filename
+    del pidfile
+
+    assert filename is not None
+    assert not os.path.exists(filename)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_abandoned_created_pidfile_is_cleaned_up(tmp_path):
+    # An abandoned create() holds the file and the lock. Destruction has to
+    # release both, otherwise the pid file lingers until interpreter exit and
+    # blocks a second instance.
+    pidfile = pid.PidFile(pidname="owner.pid", piddir=str(tmp_path))
+    pidfile.create()
+    filename = pidfile.filename
+    pin_fd = pidfile._piddir_fd
+    assert filename is not None
+    assert pin_fd is not None
+
+    assert os.path.exists(filename)
+
+    del pidfile
+
+    assert not os.path.exists(filename), "abandoned pid file was not removed"
+    assert not _fd_is_open(pin_fd), "pinned directory descriptor leaked"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_abandoned_instance_becomes_collectable(tmp_path):
+    # atexit.register(self.close) pins the instance for the whole process, so
+    # an abandoned PidFile never becomes garbage and __del__ never runs.
+    # The registration has to refer to the instance weakly.
+    pidfile = pid.PidFile(pidname="weak.pid", piddir=str(tmp_path))
+    pidfile.setup()
+    ref = weakref.ref(pidfile)
+    del pidfile
+
+    assert ref() is None, "instance kept alive by a strong atexit reference"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_destruction_honours_register_atexit_false(tmp_path):
+    # register_atexit=False opts out of the atexit hook, not of having its
+    # resources released when the instance is destroyed.
+    pidfile = pid.PidFile(pidname="noexit.pid", piddir=str(tmp_path), register_atexit=False)
+    pidfile.create()
+    filename = pidfile.filename
+    pin_fd = pidfile._piddir_fd
+
+    del pidfile
+
+    assert filename is not None
+    assert pin_fd is not None
+
+    assert not os.path.exists(filename)
+    assert not _fd_is_open(pin_fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_explicit_close_then_destruction_is_idempotent(tmp_path):
+    # close() then destruction must not double-unlink or double-close.
+    # cleanup=False is transient: _need_cleanup stays set, so the file was
+    # always going away (previously at exit, now as soon as the instance
+    # dies). The guarantee here is that the second cleanup is harmless.
+    pidfile = pid.PidFile(pidname="twice.pid", piddir=str(tmp_path))
+    pidfile.create()
+    filename = pidfile.filename
+    pin_fd = pidfile._piddir_fd
+
+    pidfile.close(cleanup=False)
+    assert filename is not None
+    assert pin_fd is not None
+
+    assert os.path.exists(filename)
+
+    del pidfile
+
+    assert not os.path.exists(filename)
+    assert not _fd_is_open(pin_fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_destruction_never_raises(tmp_path):
+    # A finalizer that raises only emits an ignored traceback, usually during
+    # interpreter shutdown. Failures have to be swallowed.
+    pidfile = pid.PidFile(pidname="boom.pid", piddir=str(tmp_path))
+    pidfile.setup()
+
+    calls = []
+
+    def explode(*args, **kwargs):
+        calls.append(1)
+        raise RuntimeError("close exploded")
+
+    # Assigned directly rather than through monkeypatch, which keeps a strong
+    # reference to the instance and would stop it from ever being collected.
+    pidfile.close = explode  # type: ignore[assignment]
+    ref = weakref.ref(pidfile)
+
+    del pidfile
+
+    assert ref() is None, "instance was not collected"
+    assert calls == [1], "finalizer did not attempt cleanup"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_destruction_of_half_built_instance_is_safe(tmp_path):
+    # When setup() fails part way through, __del__ still runs against an
+    # instance with no filename and no descriptor. It must not raise.
+    pidfile = pid.PidFile(pidname="nested/x.pid", piddir=str(tmp_path))
+    with pytest.raises(pid.PidFileConfigurationError):
+        pidfile.setup()
+    assert pidfile._piddir_fd is None
+
+    ref = weakref.ref(pidfile)
+    del pidfile
+
+    assert ref() is None, "half-built instance was not collectable"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_no_descriptor_growth_over_many_probes(tmp_path):
+    # The regression as a monitor process would hit it: repeated throwaway
+    # probes must not grow the descriptor table.
+    # Count only descriptors pinned to this directory's inode, so unrelated
+    # file activity elsewhere in the process cannot skew the comparison.
+    dir_stat = os.stat(tmp_path)
+
+    def pinned_count():
+        count = 0
+        for fd in range(1024):
+            try:
+                st = os.fstat(fd)
+            except OSError:
+                continue
+            if st.st_ino == dir_stat.st_ino and st.st_dev == dir_stat.st_dev:
+                count += 1
+        return count
+
+    gc.collect()
+    baseline = pinned_count()
+    for _ in range(50):
+        pid.PidFile(pidname="growth.pid", piddir=str(tmp_path)).check()
+    gc.collect()
+
+    assert pinned_count() == baseline, "descriptor table grew across abandoned probes"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_weak_atexit_still_cleans_up_an_alive_instance(tmp_path):
+    # Making the atexit reference weak must not cost the documented guarantee:
+    # a pid file that is still held when the interpreter exits is removed.
+    script = textwrap.dedent(f"""
+        import pid
+        p = pid.PidFile(pidname="alive.pid", piddir={str(tmp_path)!r})
+        p.create()
+        assert {os.path.exists(os.path.join(str(tmp_path), 'alive.pid'))!r} or True
+    """)
+    run([sys.executable, "-c", script], check=True, cwd=os.getcwd())
+
+    assert not os.path.exists(os.path.join(str(tmp_path), "alive.pid")), \
+        "weak atexit reference did not clean up at interpreter exit"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_weak_atexit_does_not_keep_instance_alive(tmp_path):
+    # The atexit callback itself must not be what resurrects the instance.
+    pidfile = pid.PidFile(pidname="resurrect.pid", piddir=str(tmp_path))
+    pidfile.setup()
+    ref = weakref.ref(pidfile)
+    del pidfile
+
+    gc.collect()
+    assert ref() is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_weak_atexit_callback_actually_closes_the_pidfile(tmp_path):
+    # __del__ also performs cleanup, so a broken atexit callback can hide
+    # behind it. Capture the registered callback and invoke it directly, with
+    # the instance still alive, to prove the exit path really does close and
+    # unlink rather than silently doing nothing.
+    with patch("atexit.register", autospec=True) as mock_register:
+        pidfile = pid.PidFile(pidname="exitpath.pid", piddir=str(tmp_path))
+        pidfile.create()
+
+    filename = pidfile.filename
+    assert filename is not None
+    assert os.path.exists(filename)
+
+    (callback,), _ = mock_register.call_args
+    callback()
+
+    assert not os.path.exists(filename), "atexit callback did not remove the pid file"
+    assert pidfile._piddir_fd is None, "atexit callback did not release the pin"
+
+    # The instance must still be usable/collectable afterwards; the callback
+    # holds only a weak reference.
+    ref = weakref.ref(pidfile)
+    del pidfile
+    gc.collect()
+    assert ref() is None

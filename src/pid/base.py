@@ -6,6 +6,7 @@ import signal
 import logging
 import stat
 import tempfile
+import weakref
 from collections.abc import Callable
 from contextlib import ContextDecorator
 from types import TracebackType
@@ -91,6 +92,28 @@ class PidFilePermissionError(PidFileError):
     """
 
 
+def _register_weak_atexit(pidfile: "PidFileBase") -> None:
+    """Register exit cleanup without pinning the instance in memory.
+
+    ``atexit.register(pidfile.close)`` keeps the object alive for the whole
+    life of the process: the bound method holds a strong reference to
+    ``self``, and atexit never unregisters it. A PidFile that the caller
+    abandons then never becomes garbage, so neither it nor the descriptor it
+    pinned to the pid directory is ever released (CWE-775). Referring to the
+    object weakly keeps the promised cleanup at exit while leaving the
+    instance collectable, so ``__del__`` can reclaim resources as soon as
+    the caller drops it.
+    """
+    ref = weakref.ref(pidfile)
+
+    def cleanup() -> None:
+        obj = ref()
+        if obj is not None:
+            obj.close()
+
+    atexit.register(cleanup)
+
+
 class PidFileBase(ContextDecorator):
     __slots__ = (
         "pid", "pidname", "piddir", "enforce_dotpid_postfix",
@@ -164,7 +187,7 @@ class PidFileBase(ContextDecorator):
                 self._register_term_signal()
 
             if self.register_atexit:
-                atexit.register(self.close)
+                _register_weak_atexit(self)
 
             # setup should only be performed once
             self._is_setup = True
@@ -581,6 +604,20 @@ class PidFileBase(ContextDecorator):
         except OSError:
             pass
         self._piddir_fd = None
+
+    def __del__(self) -> None:
+        """Release everything this instance still holds when its lifetime ends.
+
+        Whatever the instance claimed must be released, otherwise descriptors
+        may leak for the life of the process (CWE-775) and, for a created pid
+        file, the file itself lingers until exit.
+        """
+        try:
+            self.close()
+        except Exception as exc:  # noqa: BLE001 - do not raise in __del__
+            logger = self._logger
+            if logger is not None:
+                logger.debug("%r cleanup on destruction failed: %s", self, exc)
 
     def __enter__(self) -> Self:
         self.create()
