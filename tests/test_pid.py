@@ -1560,3 +1560,227 @@ def test_pid_decorator_forwards_non_callable_first_arg(tmp_path, pidname):
         decorated()
     assert ran is False
     assert os.listdir(piddir) == []
+
+# ---------------------------------------------------------------------------
+# O3 - ownership check scoped to writable opens
+# ---------------------------------------------------------------------------
+#
+# The uid check exists to stop chmod/truncate/write landing on somebody
+# else's inode (CWE-552). A read-only check() cannot do any of those, so
+# refusing it only broke the "is the daemon running?" probe against a pid
+# file published in a shared directory. The check is now derived from the
+# access mode, and reading a foreign-owned pid file is an explicit opt-out
+# via allow_foreign_owner. Writable opens stay refused no matter what.
+#
+# The sandbox cannot chown, so a foreign owner is simulated by narrowing
+# _trusted_uids() to exclude our own uid.
+
+
+@contextmanager
+def _foreign_owner():
+    """Pretend the current process owns nothing: only root is trusted."""
+    with patch("pid.base._trusted_uids", return_value=frozenset({0})):
+        yield
+
+
+@contextmanager
+def _nobody_owns_it(uid: int = 65534):
+    """Pretend uid is trusted, so its files read as ours."""
+    with patch("pid.base._trusted_uids", return_value=frozenset({0, uid})):
+        yield
+
+
+def _foreign_pidfile(piddir, name="daemon.pid", content="4242\n", mode=0o644):
+    path = os.path.join(piddir, name)
+    with open(path, "w") as fh:
+        fh.write(content)
+    os.chmod(path, mode)
+    return path
+
+
+def test_pid_check_foreign_owner_refused_by_default(tmp_path):
+    """A read-only check() of a foreign-owned pid file is refused."""
+    _foreign_pidfile(str(tmp_path))
+
+    with _foreign_owner():
+        with pytest.raises(pid.PidFilePermissionError, match="owned by another user"):
+            pid.PidFile(pidname="daemon.pid", piddir=str(tmp_path)).check()
+
+
+def test_pid_check_foreign_owner_opt_out_reads_the_pid(tmp_path):
+    """allow_foreign_owner=True lets a monitor read another user's pid."""
+    _foreign_pidfile(str(tmp_path), content="4242\n")
+
+    with _foreign_owner():
+        result = pid.PidFile(
+            pidname="daemon.pid", piddir=str(tmp_path), allow_foreign_owner=True
+        ).check()
+
+    # 4242 is not running, so the probe reports it as such rather than
+    # refusing. The point is the file was actually read.
+    assert result == pid.PID_CHECK_NOTRUNNING
+
+
+def test_pid_check_foreign_owner_opt_out_detects_running_pid(tmp_path):
+    """The opt-out still reports a live pid as already running."""
+    _foreign_pidfile(str(tmp_path), content=f"{os.getpid()}\n")
+
+    with _foreign_owner():
+        pf = pid.PidFile(pidname="daemon.pid", piddir=str(tmp_path), allow_foreign_owner=True)
+        with pytest.raises(pid.PidFileAlreadyRunningError):
+            pf.check()
+
+
+def test_pid_opt_out_does_not_leak_into_write_path(tmp_path):
+    """allow_foreign_owner must never make a writable open succeed.
+
+    This is the property that keeps the flag safe: it is structurally unable
+    to re-enable the CWE-552 attack, because create() opens read-write and
+    the write refusal ignores the flag entirely.
+    """
+    path = _foreign_pidfile(str(tmp_path))
+
+    with _foreign_owner():
+        pf = pid.PidFile(
+            pidname="daemon.pid", piddir=str(tmp_path), allow_foreign_owner=True
+        )
+        with pytest.raises(pid.PidFilePermissionError, match="owned by another user"):
+            pf.create()
+
+    # Untouched: not truncated, not rewritten.
+    assert open(path).read() == "4242\n"
+
+
+def test_pid_write_refusal_message_omits_read_opt_out_hint(tmp_path):
+    """The opt-out hint only makes sense on the read path."""
+    _foreign_pidfile(str(tmp_path))
+
+    with _foreign_owner():
+        pf = pid.PidFile(pidname="daemon.pid", piddir=str(tmp_path))
+        with pytest.raises(pid.PidFilePermissionError) as excinfo:
+            pf.create()
+
+    assert "allow_foreign_owner" not in str(excinfo.value)
+
+
+def test_pid_permission_error_is_caught_by_pidfileerror(tmp_path):
+    """README promises catching PidFileError captures everything."""
+    _foreign_pidfile(str(tmp_path))
+
+    assert issubclass(pid.PidFilePermissionError, pid.PidFileError)
+
+    with _foreign_owner():
+        with pytest.raises(pid.PidFileError):
+            pid.PidFile(pidname="daemon.pid", piddir=str(tmp_path)).check()
+
+
+def test_pid_root_owned_pidfile_is_trusted(tmp_path):
+    """Root is in _trusted_uids(), so the canonical probe keeps working.
+
+    This is the case O3 was originally reported as breaking. It never did:
+    _trusted_uids() includes 0, so an unprivileged caller can read a
+    root-owned pid file without any opt-out.
+
+    The sandbox cannot chown, so the inode's uid is spoofed at fstat time.
+    """
+    _foreign_pidfile(str(tmp_path), content="4242\n")
+
+    assert 0 in pid.base._trusted_uids()
+
+    real_fstat = os.fstat
+
+    def fstat_as_root(fd):
+        st = real_fstat(fd)
+        return os.stat_result((
+            stat.S_IFREG | 0o644, st.st_ino, st.st_dev, 1,
+            0, 0, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+        ))
+
+    with patch("pid.base.os.fstat", fstat_as_root):
+        # No allow_foreign_owner: a root-owned file must read fine.
+        assert pid.PidFile(pidname="daemon.pid", piddir=str(tmp_path)).check() == pid.PID_CHECK_NOTRUNNING
+
+
+def test_pid_self_owned_read_needs_no_opt_out(tmp_path):
+    """Nothing changes for the ordinary case."""
+    _foreign_pidfile(str(tmp_path), content="4242\n")
+
+    assert pid.PidFile(pidname="daemon.pid", piddir=str(tmp_path)).check() == pid.PID_CHECK_NOTRUNNING
+
+
+def test_pid_regular_file_check_still_applies_on_read(tmp_path):
+    """S_ISREG is not scoped to writes: a fifo would block the reader.
+
+    check() filters fifos earlier via its own lstat, so the guard is
+    exercised directly here. O_NONBLOCK keeps the open from blocking on a
+    writer that will never arrive.
+    """
+    fifo = os.path.join(str(tmp_path), "fifo.pid")
+    os.mkfifo(fifo)
+
+    pf = pid.PidFile(pidname="fifo.pid", piddir=str(tmp_path), allow_foreign_owner=True)
+    pf.setup()
+    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(pid.PidFileError, match="not a regular file"):
+            pf._validate_pidfile_fd(fd, "checking", writable=False)
+    finally:
+        os.close(fd)
+    pf.close()
+
+
+def test_pid_hardlink_check_still_applies_on_read(tmp_path):
+    """st_nlink is not scoped to writes either."""
+    victim = _foreign_pidfile(str(tmp_path), name="victim.pid")
+    link = os.path.join(str(tmp_path), "link.pid")
+    os.link(victim, link)
+
+    pf = pid.PidFile(pidname="link.pid", piddir=str(tmp_path), allow_foreign_owner=True)
+    with pytest.raises(pid.PidFileError, match="hard linked"):
+        pf.check()
+
+    assert os.path.exists(victim)
+
+
+def test_pid_refused_descriptor_is_closed(tmp_path):
+    """The refused descriptor is closed before the error propagates.
+
+    _open_pidfile() owns the fd outright at validation time, so it must not
+    leak it when refusing. Note the separate, pre-existing behaviour that a
+    check-only PidFile keeps its pinned directory descriptor until close():
+    abandoning such an object without close() leaks that pin, which is why
+    this asserts on the validated descriptor specifically rather than on the
+    total descriptor count.
+    """
+    _foreign_pidfile(str(tmp_path))
+
+    seen = []
+    orig = pid.base.PidFileBase._validate_pidfile_fd
+
+    def spy(self, fd, purpose, writable=True):
+        seen.append(fd)
+        return orig(self, fd, purpose, writable=writable)
+
+    with _foreign_owner(), patch.object(pid.base.PidFileBase, "_validate_pidfile_fd", spy):
+        with pytest.raises(pid.PidFilePermissionError):
+            pid.PidFile(pidname="daemon.pid", piddir=str(tmp_path)).check()
+
+    assert seen, "validation never ran"
+    refused_fd = seen[0]
+    with pytest.raises(OSError):
+        os.fstat(refused_fd)
+
+
+def test_pid_allow_foreign_owner_defaults_to_false():
+    assert pid.PidFile().allow_foreign_owner is False
+
+
+def test_pid_allow_foreign_owner_is_keyword_and_positional_safe(tmp_path):
+    """The new kwarg sits after allow_hardlink and does not shift others."""
+    _foreign_pidfile(str(tmp_path), content="4242\n")
+
+    pf = pid.PidFile("daemon.pid", str(tmp_path), True, allow_foreign_owner=True)
+    assert pf.pidname == "daemon.pid"
+    assert pf.piddir == str(tmp_path)
+    assert pf.enforce_dotpid_postfix is True
+    assert pf.allow_foreign_owner is True

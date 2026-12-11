@@ -27,6 +27,9 @@ Changelog
    pid range before use, and a pid file that cannot be parsed raises
    `PidFileUnreadableError` without leaking its contents or releasing the lock
    (CWE-20, CWE-209).
+- Ownership of the pid file is enforced and can raise `PidFilePermissionError`.
+   This can be relaxed for reading a pid file published in a shared directory by
+   another user is available on request with `PidFile(allow_foreign_owner=True)`.
 
 3.0.5
 -----

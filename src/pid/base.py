@@ -82,12 +82,21 @@ class PidFileAlreadyLockedError(PidFileError):
     pass
 
 
+class PidFilePermissionError(PidFileError):
+    """Raised when the pid file is refused because of who owns it.
+
+    Subclasses `PidFileError` so callers catching that still see it, while
+    allowing monitoring code to tell a refusal apart from a missing or
+    unreadable pid file.
+    """
+
+
 class PidFileBase(ContextDecorator):
     __slots__ = (
         "pid", "pidname", "piddir", "enforce_dotpid_postfix",
         "register_term_signal_handler", "register_atexit", "filename",
         "fh", "lock_pidfile", "chmod", "uid", "gid", "force_tmpdir",
-        "allow_samepid", "allow_hardlink", "encoding", "_logger",
+        "allow_samepid", "allow_hardlink", "allow_foreign_owner", "encoding", "_logger",
         "_is_setup", "_need_cleanup", "_piddir_fd", "_pidname",
         "_fh_identity",
     )
@@ -106,6 +115,7 @@ class PidFileBase(ContextDecorator):
         force_tmpdir: bool = False,
         allow_samepid: bool = False,
         allow_hardlink: bool = False,
+        allow_foreign_owner: bool = False,
         encoding: str = "utf-8",
     ):
         self.pidname = pidname
@@ -120,6 +130,7 @@ class PidFileBase(ContextDecorator):
         self.force_tmpdir = force_tmpdir
         self.allow_samepid = allow_samepid
         self.allow_hardlink = allow_hardlink
+        self.allow_foreign_owner = allow_foreign_owner
         self.encoding = encoding
 
         self.fh: TextIO | None = None
@@ -295,7 +306,7 @@ class PidFileBase(ContextDecorator):
             raise
 
         try:
-            self._validate_pidfile_fd(fd, purpose)
+            self._validate_pidfile_fd(fd, purpose, writable=mode != "r")
         except BaseException:
             # The descriptor is ours alone at this point, so close it before
             # propagating the refusal.
@@ -382,7 +393,7 @@ class PidFileBase(ContextDecorator):
     def _pid_exists(self, pid: int) -> bool:
         raise NotImplementedError()
 
-    def _validate_pidfile_fd(self, fd: int, purpose: str) -> None:
+    def _validate_pidfile_fd(self, fd: int, purpose: str, writable: bool = True) -> None:
         """Refuse a pid file whose inode is not exclusively ours (CWE-59).
 
         O_NOFOLLOW only stops the last path component from being a symlink. A
@@ -390,6 +401,13 @@ class PidFileBase(ContextDecorator):
         to an inode somebody else can read and write. chmod, truncate and write
         below would then operate on that inode, so validate the descriptor we
         actually got before touching it.
+
+        The ownership check only applies to writable opens: a read-only check()
+        cannot chmod, truncate or write, and refusing it would break the
+        standard "is the daemon running?" probe against a pid file published in
+        a shared directory. Callers that legitimately monitor another user's
+        service can opt out with allow_foreign_owner=True. Writable opens are
+        refused regardless of that flag.
         """
         if self.filename is None:
             raise PidFileError("Cannot validate pid file because filename is not set")
@@ -401,8 +419,13 @@ class PidFileBase(ContextDecorator):
 
         # A pre-existing pid file owned by somebody else is not ours to modify.
         if st.st_uid not in _trusted_uids():
-            raise PidFileError(
-                f"Refusing to use pid file '{self.filename}' for {purpose} because it is owned by another user")
+            if writable:
+                raise PidFilePermissionError(
+                    f"Refusing to use pid file '{self.filename}' for {purpose} because it is owned by another user")
+            if not self.allow_foreign_owner:
+                raise PidFilePermissionError(
+                    f"Refusing to use pid file '{self.filename}' for {purpose} because it is owned by another user "
+                    "(pass allow_foreign_owner=True to read a pid file published by another user)")
 
         # st_nlink is not meaningful on platforms without hardlink semantics.
         if not self.allow_hardlink and getattr(st, "st_nlink", 1) != 1:

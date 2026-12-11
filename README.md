@@ -35,6 +35,31 @@ Callers that hardlink pid files on purpose can opt out with
 pid file is still refused when it is not a regular file or when it is owned by
 another user.
 
+The ownership check exists to stop `chmod`, `truncate` and `write` landing on
+somebody else's inode. Root is always trusted, so an unprivileged caller can
+always read a root-owned pid file. A pid file owned by a *third* user is
+refused, whether the open is for reading or writing.
+
+For the read-only `check()` the ownership check can be relaxed, e.g. for
+monitoring processes that legitimately watch another user's service in a
+shared directory:
+
+```python
+# Monitoring another user's service from a shared pid directory.
+pidfile = pid.PidFile(
+    pidname="some_service",
+    piddir="/var/run/myservices",
+    allow_foreign_owner=True,
+)
+
+if pidfile.check() == pid.PID_CHECK_NOTRUNNING:
+    ...
+```
+
+`allow_foreign_owner` never relaxes writes. `create()` opens the pid file
+read-write and is refused regardless of the flag, so it cannot be used to
+modify or overwrite a file owned by somebody else.
+
 The pid directory is pinned to a file descriptor once it has been validated.
 Later operations like open, stat and unlink happen relative to that descriptor,
 so a symlink swap of the directory after setup cannot redirect the pid file
@@ -135,6 +160,11 @@ PidFileAlreadyRunningError when running a program twice.
 
 If you just want to know if a program is already running its easiest to catch
 just PidFileError since it will capture all possible PidFile exceptions.
+
+`PidFilePermissionError` is raised when the pid file is refused because of who
+owns it. It is a `PidFileError` subclass, so it is already captured by the
+advice above; catching it separately lets you tell a refusal apart from a
+missing or unreadable pid file.
 
 Platform Support & Caveats
 --------------------------

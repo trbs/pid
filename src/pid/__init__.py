@@ -11,6 +11,7 @@ from .base import (
     PidFileUnreadableError,
     PidFileAlreadyRunningError,
     PidFileAlreadyLockedError,
+    PidFilePermissionError,
 )
 
 if sys.platform == "win32":
@@ -38,4 +39,5 @@ __all__ = [
     'PidFileUnreadableError',
     'PidFileAlreadyRunningError',
     'PidFileAlreadyLockedError',
+    'PidFilePermissionError',
 ]
