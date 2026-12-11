@@ -69,6 +69,27 @@ On Windows there is no `openat()`, so this descriptor relative containment is
 unavailable and the library falls back to a path based open. The symlink checks
 still apply, but they remain a check-then-use race there.
 
+Pid file names
+--------------
+
+When `pidname` is omitted it is derived from `sys.argv[0]`, which whoever
+launches the process controls. The name is always reduced to a single path
+component opened relative to the pid directory, so it cannot escape that
+directory; it is additionally validated so that it is legible, visible and
+portable. A `PidFileConfigurationError` is raised for names that:
+
+- contain control characters, which otherwise survive into directory listings,
+  log lines and error messages, where a newline can forge or truncate output
+  (CWE-117)
+- begin with a dot, which would create a 'hidden' file
+- are reserved device names on Windows (`con`, `nul`, `com1`, ...). These are
+  refused on every platform, so a name that silently opens a console or serial
+  port on Windows cannot appear in working configuration
+- are longer than 255 bytes
+
+Names are measured in bytes, and the limit applies to the final component, so
+`PidFile(pidname="/run/foo/.hidden")` is refused for its file part.
+
 Context Manager, Daemons and Logging
 ------------------------------------
 

@@ -1,17 +1,19 @@
 import sys
 import importlib.metadata
-from .base import (
-    DEFAULT_PID_DIR,
-    PID_CHECK_EMPTY,
-    PID_CHECK_NOFILE,
-    PID_CHECK_SAMEPID,
-    PID_CHECK_NOTRUNNING,
+from .exceptions import (
     PidFileError,
     PidFileConfigurationError,
     PidFileUnreadableError,
     PidFileAlreadyRunningError,
     PidFileAlreadyLockedError,
     PidFilePermissionError,
+)
+from .base import (
+    DEFAULT_PID_DIR,
+    PID_CHECK_EMPTY,
+    PID_CHECK_NOFILE,
+    PID_CHECK_SAMEPID,
+    PID_CHECK_NOTRUNNING,
 )
 
 if sys.platform == "win32":

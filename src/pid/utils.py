@@ -1,13 +1,29 @@
 import os
+import re
 import sys
 import errno
 import tempfile
+
+from .exceptions import PidFileConfigurationError
 
 
 # Largest pid we will accept, chosen to be portable without probing the
 # platform: 4_194_304 is Linux's maximum kernel.pid_max, and 32_768 is the
 # ceiling every 32-bit pid space we support stays under.
 PID_T_MAX = 4_194_304 if sys.maxsize > 2**32 else 32_768
+
+# Conservative upper bound for the pidfile filename. Most filesystems allow
+# 255 bytes; the kernel still enforces the real, possibly smaller, limit of
+# the filesystem in use.
+PIDNAME_MAX = 255
+
+# Control characters are refused.
+_INVALID_PIDNAME_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+# Reserved device names on Windows. Rejected on every platform, so that
+# the same pidname is valid everywhere and a name that silently opens a console
+# or serial port on Windows never appears in working configuration.
+_WINDOWS_RESERVED_NAMES = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
 
 
 def nofollow_errnos() -> frozenset[int]:
@@ -39,6 +55,46 @@ def has_separator(name: str) -> bool:
     if os.altsep is not None and os.altsep in name:
         return True
     return False
+
+
+def validate_pidname(pidname: str) -> str:
+    """Reject pid file names that cannot safely name a file in the pid directory.
+
+    What is checked here is that the name is a usable, legible, portable file name:
+
+    * control characters, which can truncate or forge log and listing output
+      (CWE-117), and NUL, which cannot reach the filesystem at all
+    * an empty name, and names with a leading dot including the ``'.'`` and
+      ``'..'`` that would otherwise name the pid directory itself or its parent.
+    * names that are reserved device names on Windows, which there open a
+      console or serial port instead of a file
+    * names too long for the filesystem (conservatively limited to 255 bytes,
+      which is the maximum on most filesystems)
+
+    Returns the name unchanged. Raises `PidFileConfigurationError` on refusal.
+    """
+    if _INVALID_PIDNAME_CHARS.search(pidname):
+        raise PidFileConfigurationError(
+            f"Invalid pid file name {pidname!r}: must not contain control characters")
+
+    if not pidname:
+        raise PidFileConfigurationError(
+            "Invalid pid file name: must name a file inside the pid directory")
+
+    if pidname.startswith("."):
+        raise PidFileConfigurationError(
+            f"Invalid pid file name {pidname!r}: must not begin with a dot, "
+            "which would hide the pid file")
+
+    if len(pidname.encode()) > PIDNAME_MAX:
+        raise PidFileConfigurationError(
+            f"Invalid pid file name: {len(pidname.encode())} bytes exceeds the maximum of {PIDNAME_MAX}")
+
+    if _WINDOWS_RESERVED_NAMES.match(pidname):
+        raise PidFileConfigurationError(
+            f"Invalid pid file name {pidname!r}: reserved device name on Windows")
+
+    return pidname
 
 
 def supports_dir_fd() -> bool:

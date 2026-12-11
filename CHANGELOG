@@ -35,6 +35,11 @@ Changelog
    creating a reference cycle and resources are released when the instance is
    destroyed. This covers throwaway usage such as `PidFile(...).check()` or an
    explicit `del pidfile`.
+- Pid file names are validated, including the name derived from `sys.argv[0]`,
+   which the caller of the process controls. Names containing control characters
+   (CWE-117), names beginning with a dot, reserved Windows device names, and
+   names longer than 255 bytes now raise `PidFileConfigurationError` instead of
+   producing a hidden, colliding or problematic pid file.
 
 3.0.5
 -----

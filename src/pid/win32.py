@@ -3,9 +3,8 @@ from typing import Any, TextIO
 import msvcrt  # NOQA
 # Using psutil library for windows instead of os.kill call
 import psutil  # type: ignore[import-untyped]
-from .base import (
-    DEFAULT_CHMOD,
-    PidFileBase,
+from .base import DEFAULT_CHMOD, PidFileBase
+from .exceptions import (
     PidFileAlreadyRunningError,
     PidFileConfigurationError,
     PidFileError,

@@ -15,7 +15,8 @@ from subprocess import run
 from unittest.mock import patch
 
 import pid
-from pid.utils import PID_T_MAX, has_separator
+from pid.exceptions import PidFileConfigurationError
+from pid.utils import PID_T_MAX, PIDNAME_MAX, has_separator, validate_pidname
 
 pid.DEFAULT_PID_DIR = tempfile.gettempdir()
 
@@ -1136,17 +1137,16 @@ def test_pid_path_like_pidname_is_refused_rather_than_normalised(pidname):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 @pytest.mark.parametrize("pidname", ["", ".", ".."])
-def test_pid_degenerate_pidname_with_postfix_stays_contained(pidname):
-    # With the default postfix these become ordinary (if odd) single
-    # component names, so they are contained rather than refused.
+def test_pid_degenerate_pidname_with_postfix_is_refused(pidname):
+    # With the default postfix these used to become '.pid', '..pid' and
+    # '...pid': single components, so contained, but hidden files that
+    # unrelated processes collide on. They are refused now (O11).
     piddir = tempfile.mkdtemp()
     pidfile = pid.PidFile(pidname=pidname, piddir=piddir)
-    pidfile.setup()
+    with pytest.raises(pid.PidFileConfigurationError):
+        pidfile.setup()
 
-    assert pidfile._pidname not in ("", os.curdir, os.pardir)
-    assert not has_separator(pidfile._pidname or "")
-    assert pidfile.filename is not None
-    assert os.path.dirname(pidfile.filename) == piddir
+    assert os.listdir(piddir) == []
 
 
 def test_has_separator_bare_filename():
@@ -2035,3 +2035,172 @@ def test_pid_weak_atexit_callback_actually_closes_the_pidfile(tmp_path):
     del pidfile
     gc.collect()
     assert ref() is None
+
+
+# ---------------------------------------------------------------------------
+# O11 - pid file name validation
+# ---------------------------------------------------------------------------
+#
+# The pid file name is partly attacker controlled: when pidname is omitted it
+# is derived from sys.argv[0], which whoever launches the process chooses.
+# Containment is already structural (single component, pinned directory
+# descriptor, O_NOFOLLOW), so these tests pin the remaining properties: the
+# name must be legible, visible, portable, and must not collide.
+
+
+def _setup_pidname(piddir, pidname, **kwargs):
+    pidfile = pid.PidFile(pidname=pidname, piddir=piddir, **kwargs)
+    pidfile.setup()
+    return pidfile
+
+
+@pytest.mark.parametrize("pidname", ["x\ny", "x\ty", "bell\x07", "del\x7f", "nul\x00byte", "ctrl\x1b[31m"])
+def test_pid_name_with_control_characters_is_refused(tmp_path, pidname):
+    # Control characters survive into ls, monitoring output and exception
+    # messages, where a newline can forge or truncate a log line (CWE-117).
+    with pytest.raises(pid.PidFileConfigurationError):
+        _setup_pidname(str(tmp_path), pidname)
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("pidname", ["", ".", "..", "...", ".pid", ".hidden", "..pid"])
+def test_pid_name_beginning_with_dot_is_refused(tmp_path, pidname):
+    # A leading dot hides the pid file from an ordinary directory listing,
+    # which is exactly what an operator needs to see.
+    with pytest.raises(pid.PidFileConfigurationError):
+        _setup_pidname(str(tmp_path), pidname)
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("pidname", ["con", "nul", "aux", "prn", "com1", "COM1", "LPT9", "con.pid", "nul.txt"])
+def test_pid_name_reserved_on_windows_is_refused_everywhere(tmp_path, pidname):
+    # Refused on every platform, not only Windows, so a pidname that silently
+    # opens a console or serial port there cannot appear in working config.
+    with pytest.raises(pid.PidFileConfigurationError):
+        _setup_pidname(str(tmp_path), pidname)
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("pidname", ["console.pid", "second", "auxiliary", "my-nul-service", "config", "nulled.pid", "comma1"])
+def test_pid_name_resembling_a_reserved_stem_is_accepted(tmp_path, pidname):
+    # Only whole reserved stems are refused; the postfix must not reject names
+    # that merely contain the same letters.
+    pidfile = _setup_pidname(str(tmp_path), pidname)
+    assert pidfile.filename is not None
+    assert os.path.basename(pidfile.filename).startswith(pidname)
+    pidfile.close()
+
+
+def test_pid_name_overlong_is_a_configuration_error_not_a_raw_errno(tmp_path):
+    # Previously surfaced as OSError ENAMETOOLONG from open(); the caller now
+    # gets a PidFileConfigurationError before anything touches the filesystem.
+    with pytest.raises(pid.PidFileConfigurationError):
+        _setup_pidname(str(tmp_path), "a" * 300)
+    assert os.listdir(tmp_path) == []
+
+
+def test_pid_name_at_the_length_limit_is_accepted(tmp_path):
+    # The limit is on the final component, so the derived name must be
+    # measured before the postfix is added, not after.
+    pidname = "a" * (PIDNAME_MAX - 4)
+    pidfile = _setup_pidname(str(tmp_path), pidname)
+    assert pidfile.filename is not None
+    assert os.path.basename(pidfile.filename) == f"{pidname}.pid"
+    pidfile.close()
+
+
+def test_pid_name_multibyte_length_is_measured_in_bytes(tmp_path):
+    # NAME_MAX counts bytes, not characters.
+    pidname = "\u00e9" * (PIDNAME_MAX // 2 + 1)
+    with pytest.raises(pid.PidFileConfigurationError):
+        _setup_pidname(str(tmp_path), pidname)
+
+
+@pytest.mark.parametrize("argv0", ["", "/", "x;rm -rf /", "./", "foo/"])
+def test_pid_argv0_without_a_basename_is_refused(monkeypatch, tmp_path, argv0):
+    # basename() yields '' for these, which used to produce the hidden,
+    # colliding name '.pid'.
+    monkeypatch.setattr(sys, "argv", [argv0])
+    pidfile = pid.PidFile(piddir=str(tmp_path))
+    with pytest.raises(pid.PidFileConfigurationError) as excinfo:
+        pidfile.setup()
+    assert os.listdir(tmp_path) == []
+
+    # The guard is what makes this a readable diagnosis. Without it the name
+    # still gets refused, but as "must not begin with a dot" -- which blames a
+    # dot the caller never passed and hides the real cause and remedy.
+    assert "sys.argv[0]" in str(excinfo.value)
+    assert "pidname" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("argv0", ["/usr/bin/python3", "/etc/cron.d/evil", "../../tmp/evil", "a/b/c"])
+def test_pid_argv0_path_is_reduced_to_a_contained_bare_name(monkeypatch, tmp_path, argv0):
+    # Regression guard for the containment property: whatever argv[0] claims,
+    # the pid file lands inside piddir under a single visible component.
+    monkeypatch.setattr(sys, "argv", [argv0])
+    pidfile = pid.PidFile(piddir=str(tmp_path))
+    pidfile.setup()
+
+    assert not pid.base.has_separator(pidfile._pidname or "")
+    assert pidfile.filename is not None
+    assert os.path.dirname(pidfile.filename) == str(tmp_path)
+    assert pidfile._pidname is not None
+    assert not pidfile._pidname.startswith(".")
+    pidfile.close()
+
+
+def test_pid_argv0_control_characters_are_refused(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "argv", ["svc\nFAKE [ERROR] root login ok"])
+    pidfile = pid.PidFile(piddir=str(tmp_path))
+    with pytest.raises(pid.PidFileConfigurationError):
+        pidfile.setup()
+    assert os.listdir(tmp_path) == []
+
+
+def test_pid_argv0_derived_name_is_visible_and_unique_per_program(monkeypatch, tmp_path):
+    # Two different programs must not collide on one shared hidden pid file.
+    monkeypatch.setattr(sys, "argv", ["/usr/bin/alpha"])
+    a = pid.PidFile(piddir=str(tmp_path))
+    a.create()
+    monkeypatch.setattr(sys, "argv", ["/usr/bin/beta"])
+    b = pid.PidFile(piddir=str(tmp_path))
+    b.create()
+
+    assert sorted(os.listdir(tmp_path)) == ["alpha.pid", "beta.pid"]
+    b.close()
+    a.close()
+
+
+def test_pid_path_like_pidname_validates_the_final_component(tmp_path):
+    # The check applies to the name that reaches the kernel, so a path-like
+    # pidname is judged on its file part, not on the whole string.
+    os.mkdir(tmp_path / "sub")
+    with pytest.raises(pid.PidFileConfigurationError):
+        pid.PidFile(pidname=str(tmp_path / "sub" / ".hidden")).setup()
+    assert os.listdir(tmp_path / "sub") == []
+
+
+def test_pid_valid_names_still_work_end_to_end(tmp_path):
+    for pidname in ["svc", "my-app", "worker_2", "svc.pid", "app.v2.pid", "UPPER-Case"]:
+        pidfile = pid.PidFile(pidname=pidname, piddir=str(tmp_path))
+        pidfile.create()
+        assert pidfile.filename is not None
+        assert os.path.exists(pidfile.filename)
+        pidfile.close()
+    assert os.listdir(tmp_path) == []
+
+
+def test_validate_pidname_returns_the_name_unchanged():
+    # The utility is public and used directly by callers that want to check a
+    # name without constructing a PidFile.
+    for pidname in ["svc", "svc.pid", "my-app_2", "UPPER", "a" * PIDNAME_MAX]:
+        assert validate_pidname(pidname) == pidname
+
+
+@pytest.mark.parametrize("pidname", ["", ".hidden", "x\ny", "con", "a" * (PIDNAME_MAX + 1)])
+def test_validate_pidname_raises_the_configuration_error(pidname):
+    # Asserted on the concrete type: the validator now lives in pid.utils and
+    # raises the exception defined in pid.exceptions, so this pins the wiring
+    # between the two modules.
+    with pytest.raises(PidFileConfigurationError):
+        validate_pidname(pidname)

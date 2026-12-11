@@ -1,8 +1,8 @@
 import os
 import errno
 import fcntl
-from .base import (
-    PidFileBase,
+from .base import PidFileBase
+from .exceptions import (
     PidFileAlreadyRunningError,
     PidFileError,
 )

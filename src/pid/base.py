@@ -11,6 +11,14 @@ from collections.abc import Callable
 from contextlib import ContextDecorator
 from types import TracebackType
 from typing import TextIO, Self, Literal
+from .exceptions import (
+    PidFileAlreadyLockedError,
+    PidFileAlreadyRunningError,
+    PidFileConfigurationError,
+    PidFileError,
+    PidFilePermissionError,
+    PidFileUnreadableError,
+)
 from .utils import (
     determine_pid_directory,
     effective_access,
@@ -20,6 +28,7 @@ from .utils import (
     nofollow_errnos,
     pin_directory,
     supports_dir_fd,
+    validate_pidname,
     PID_T_MAX,
 )
 
@@ -59,37 +68,6 @@ def _symlink_is_trusted(st: os.stat_result, parent_st: os.stat_result) -> bool:
     if parent_st.st_uid in trusted_uids:
         return True
     return bool(parent_st.st_mode & stat.S_ISVTX)
-
-
-class PidFileError(Exception):
-    pass
-
-
-class PidFileConfigurationError(Exception):
-    pass
-
-
-class PidFileUnreadableError(PidFileError):
-    pass
-
-
-class PidFileAlreadyRunningError(PidFileError):
-    def __init__(self, message: str | Exception, pid: int | None = None):
-        self.message = message
-        self.pid = pid
-
-
-class PidFileAlreadyLockedError(PidFileError):
-    pass
-
-
-class PidFilePermissionError(PidFileError):
-    """Raised when the pid file is refused because of who owns it.
-
-    Subclasses `PidFileError` so callers catching that still see it, while
-    allowing monitoring code to tell a refusal apart from a missing or
-    unreadable pid file.
-    """
 
 
 def _register_weak_atexit(pidfile: "PidFileBase") -> None:
@@ -197,6 +175,13 @@ class PidFileBase(ContextDecorator):
         piddir = self.piddir
         if pidname is None:
             argv_basename = os.path.basename(sys.argv[0])
+            if not argv_basename:
+                # An empty basename would yield the hidden, colliding name
+                # '.pid'. Refusing it keeps every pid file both visible and
+                # explicitly attributable to the process that owns it.
+                raise PidFileConfigurationError(
+                    f"Cannot derive a pid file name from sys.argv[0] '{sys.argv[0]}': "
+                    "no file name could be determined; pass an explicit pidname")
             pidname = f"{argv_basename}.pid"
         if self.enforce_dotpid_postfix and not pidname.endswith(".pid"):
             pidname = f"{pidname}.pid"
@@ -217,9 +202,7 @@ class PidFileBase(ContextDecorator):
                     "pass the directory in piddir and the file name in pidname")
             piddir, pidname = os.path.split(pidname)
 
-        if not pidname or pidname in (os.curdir, os.pardir):
-            raise PidFileConfigurationError(
-                f"Invalid pid file name '{pidname}': must name a file inside the pid directory")
+        validate_pidname(pidname)
 
         if piddir is None:
             if self.force_tmpdir:
