@@ -18,6 +18,15 @@ Changelog
 - The `mock` backport dependency and the universal (Python 2 + Python 3) wheel are
    dropped.
 - Do not use a pid file that is a hard link (CWE-59).
+- Pid directory is pinned to a file descriptor once validated. A symlink swap of
+   the directory after setup() can no longer redirect the pid file (CWE-59).
+- The pid file is only removed on close() while its name still refers to the
+   inode that was created, so a file swapped in underneath us is left alone
+   instead of being deleted (CWE-367).
+- Pid file contents are validated as strict ASCII digits within the platform
+   pid range before use, and a pid file that cannot be parsed raises
+   `PidFileUnreadableError` without leaking its contents or releasing the lock
+   (CWE-20, CWE-209).
 
 3.0.5
 -----

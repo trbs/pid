@@ -13,9 +13,12 @@ from typing import TextIO, Self, Literal
 from .utils import (
     determine_pid_directory,
     effective_access,
+    has_separator,
     is_within_directory,
     lstat_or_none,
     nofollow_errnos,
+    pin_directory,
+    supports_dir_fd,
     PID_T_MAX,
 )
 
@@ -85,7 +88,8 @@ class PidFileBase(ContextDecorator):
         "register_term_signal_handler", "register_atexit", "filename",
         "fh", "lock_pidfile", "chmod", "uid", "gid", "force_tmpdir",
         "allow_samepid", "allow_hardlink", "encoding", "_logger",
-        "_is_setup", "_need_cleanup",
+        "_is_setup", "_need_cleanup", "_piddir_fd", "_pidname",
+        "_fh_identity",
     )
 
     def __init__(
@@ -126,6 +130,13 @@ class PidFileBase(ContextDecorator):
         self._is_setup = False
         self._need_cleanup = False
 
+        # Descriptor pinned to the validated pid directory inode, the single
+        # path component to open through it, and the identity of the inode we
+        # hold open. See _make_filename() and _remove_pidfile().
+        self._piddir_fd: int | None = None
+        self._pidname: str | None = None
+        self._fh_identity: tuple[int, int] | None = None
+
     @property
     def logger(self) -> logging.Logger:
         if not self._logger:
@@ -155,11 +166,32 @@ class PidFileBase(ContextDecorator):
             pidname = f"{argv_basename}.pid"
         if self.enforce_dotpid_postfix and not pidname.endswith(".pid"):
             pidname = f"{pidname}.pid"
+
+        # A pid file name must be a single path component. That is what makes
+        # the containment guarantee structural instead of a race: every later
+        # open is one component relative to a pinned directory descriptor, and
+        # O_NOFOLLOW guards the last component -- with only one component, that
+        # is all of them, so there is no intermediate left to swap out between
+        # the check and the open (CWE-59).
+        #
+        # A path-like pidname is split, so that PidFile("/run/foo/foo.pid")
+        # just works. Combining it with an explicit piddir is refused.
+        if has_separator(pidname):
+            if piddir is not None:
+                raise PidFileConfigurationError(
+                    f"Pid file name '{pidname}' must not contain a path separator when piddir is set; "
+                    "pass the directory in piddir and the file name in pidname")
+            piddir, pidname = os.path.split(pidname)
+
+        if not pidname or pidname in (os.curdir, os.pardir):
+            raise PidFileConfigurationError(
+                f"Invalid pid file name '{pidname}': must name a file inside the pid directory")
+
         if piddir is None:
-            if os.path.isdir(DEFAULT_PID_DIR) and self.force_tmpdir is False:
-                piddir = DEFAULT_PID_DIR
-            else:
+            if self.force_tmpdir:
                 piddir = tempfile.gettempdir()
+            else:
+                piddir = DEFAULT_PID_DIR
 
         # NB: os.path.isdir() follows symlinks, so it cannot be used to decide
         # whether the pid file directory is safe (CWE-59). An attacker able to
@@ -208,10 +240,28 @@ class PidFileBase(ContextDecorator):
             raise PidFileError(
                 f"Pid file '{filename}' resolves outside of pid file directory '{piddir}'")
 
+        # Validate first, then pin. The checks above only describe the path at
+        # this instant; holding a descriptor to the validated inode is what
+        # stops an attacker who swaps the directory afterwards, between here
+        # and the open in _open_pidfile() (CWE-59).
+        self.piddir = piddir
+        self._pidname = pidname
+        if supports_dir_fd():
+            try:
+                self._piddir_fd = pin_directory(piddir)
+            except OSError as exc:
+                raise IOError(f"Pid file directory '{piddir}' cannot be pinned: {exc.strerror}") from exc
+
         return filename
 
     def _open_pidfile(self, flags: int, mode: Literal["r", "a+"], purpose: str) -> TextIO:
         """Open self.filename without ever following a symlink (CWE-59).
+
+        When a pinned directory descriptor is available the file is opened by
+        its single component relative to that descriptor, so neither the
+        directory nor the file can be redirected by a symlink swap after
+        setup(). Otherwise this falls back to the path based open, which is
+        inherently racy and is what Windows has to rely on.
 
         Returns a file object that owns the descriptor, so callers get the
         usual ``with``/close semantics and never have to juggle a bare fd.
@@ -227,10 +277,17 @@ class PidFileBase(ContextDecorator):
 
         flags |= getattr(os, "O_NOFOLLOW", 0)
         try:
-            # Created 0o600 on purpose: _chmod() widens it again once pid
-            # owns the file, so the file is never briefly world readable
-            # while it still could be a symlink to someone else's file.
-            fd = os.open(self.filename, flags, 0o600)
+            if self._piddir_fd is not None and self._pidname is not None:
+                # Created 0o600 on purpose: _chmod() widens it again once pid
+                # owns the file, so the file is never briefly world readable
+                # while it still could be a symlink to someone else's file.
+                fd = os.open(self._pidname, flags, 0o600, dir_fd=self._piddir_fd)
+            else:
+                # No pin: either the platform has no dir_fd support (Windows)
+                # or close() already released it. This open follows symlinks
+                # in intermediate components, so it is only reached where the
+                # library never had the stronger guarantee to begin with.
+                fd = os.open(self.filename, flags, 0o600)
         except OSError as exc:
             if exc.errno in O_NOFOLLOW_ERRNOS:
                 raise PidFileError(
@@ -361,16 +418,66 @@ class PidFileBase(ContextDecorator):
     def _chown(self) -> None:
         raise NotImplementedError()
 
+    def _stat_pidfile(self) -> os.stat_result | None:
+        """Stat the pid file without following a symlink, or None if absent.
+
+        Uses the pinned directory descriptor when we hold one, so the answer
+        describes our directory rather than whatever the path now points at.
+        """
+        if self._piddir_fd is not None and self._pidname is not None:
+            try:
+                return os.stat(self._pidname, dir_fd=self._piddir_fd, follow_symlinks=False)
+            except OSError:
+                return None
+
+        if not self.filename:
+            return None
+        try:
+            return os.lstat(self.filename)
+        except OSError:
+            return None
+
+    def _remove_pidfile(self) -> None:
+        """Delete the pid file.
+
+        Guard against deleting somebody else's file (CWE-59).
+
+        If we recorded the inode we created, refuse to unlink anything that has
+        since been swapped in the time before running _remove_pidfile(), otherwise
+        we might be deleting a planted file (CWE-367).
+        """
+        st = self._stat_pidfile()
+        if st is None or not stat.S_ISREG(st.st_mode):
+            return
+
+        if self._fh_identity is not None:
+            current = (st.st_ino, st.st_dev)
+            if current != self._fh_identity:
+                self.logger.debug(
+                    "%r leaving pid file in place: inode changed from %s to %s",
+                    self, self._fh_identity, current)
+                return
+
+        if self._piddir_fd is not None and self._pidname is not None:
+            os.unlink(self._pidname, dir_fd=self._piddir_fd)
+        elif self.filename:
+            os.remove(self.filename)
+
     def check(self) -> str:
         self.setup()
 
         self.logger.debug("%r check pidfile: %s", self, self.filename)
 
         if self.fh is None:
-            if self.filename and os.path.isfile(self.filename):
-                with self._open_pidfile(os.O_RDONLY, "r", "checking") as fh:
-                    return self._inner_check(fh)
-            return PID_CHECK_NOFILE
+            st = self._stat_pidfile()
+            # A symlink is deliberately not filtered out here: reporting
+            # PID_CHECK_NOFILE would hide the tampering, and _open_pidfile()
+            # owns the refusal message (CWE-59).
+            if st is None or (not stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)):
+                return PID_CHECK_NOFILE
+
+            with self._open_pidfile(os.O_RDONLY, "r", "checking") as fh:
+                return self._inner_check(fh)
 
         return self._inner_check(self.fh)
 
@@ -384,12 +491,25 @@ class PidFileBase(ContextDecorator):
         # NB: no O_TRUNC/O_EXCL here -- the file is only truncated below, after
         # check() has cleared it, and stale pidfiles have to stay reusable.
         self.fh = self._open_pidfile(os.O_RDWR | os.O_CREAT | os.O_APPEND, "a+", "creating")
+        # Remember which inode we actually took ownership of, so close() can
+        # tell our file from one that was swapped in later (CWE-367).
+        st = os.fstat(self.fh.fileno())
+        self._fh_identity = (st.st_ino, st.st_dev)
+
         if self.lock_pidfile:
             try:
                 self._flock(self.fh.fileno())
             except IOError as exc:
                 if not self.allow_samepid:
-                    self.close(cleanup=False)
+                    # Close our handle, but deliberately keep the pinned
+                    # directory descriptor: a retry of create() must stay
+                    # contained to the validated inode instead of falling back
+                    # to the racy path based open (CWE-59). Re-pinning by path
+                    # is not an option -- if the directory was swapped, the
+                    # path now leads to the attacker's directory. close()
+                    # releases the pin once the object is done with it.
+                    fh, self.fh = self.fh, None
+                    fh.close()
                     raise PidFileAlreadyLockedError(exc)
 
         check_result = self.check()
@@ -422,9 +542,22 @@ class PidFileBase(ContextDecorator):
             if exc.errno != errno.EBADF:
                 raise
         finally:
-            if self.filename and os.path.isfile(self.filename) and cleanup:
-                os.remove(self.filename)
+            if cleanup:
+                self._remove_pidfile()
                 self._need_cleanup = False
+            if fh is self.fh:
+                # Closing our own handle means the object is done; a transient
+                # handle from check() is not, and must leave the pin in place.
+                self._release_piddir_fd()
+
+    def _release_piddir_fd(self) -> None:
+        if self._piddir_fd is None:
+            return
+        try:
+            os.close(self._piddir_fd)
+        except OSError:
+            pass
+        self._piddir_fd = None
 
     def __enter__(self) -> Self:
         self.create()

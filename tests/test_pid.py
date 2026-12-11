@@ -1,5 +1,6 @@
 import os
 import os.path
+import shutil
 import stat
 import sys
 import errno
@@ -11,7 +12,7 @@ from subprocess import run
 from unittest.mock import patch
 
 import pid
-from pid.utils import PID_T_MAX
+from pid.utils import PID_T_MAX, has_separator
 
 pid.DEFAULT_PID_DIR = tempfile.gettempdir()
 
@@ -780,8 +781,9 @@ def test_pid_symlinked_piddir_still_works():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_symlinked_intermediate_directory_is_refused():
-    # O_NOFOLLOW only guards the last component, so a symlinked directory
-    # reached through pidname must be caught by the containment check.
+    # A pidname that reaches a symlinked intermediate directory is now refused
+    # up front: pidname must be a single component, so there is no intermediate
+    # left for O_NOFOLLOW to miss (CWE-59).
     piddir = tempfile.mkdtemp()
     outside = tempfile.mkdtemp()
     victim = os.path.join(outside, "victim")
@@ -790,11 +792,12 @@ def test_pid_symlinked_intermediate_directory_is_refused():
     os.chmod(victim, 0o600)
     os.symlink(outside, os.path.join(piddir, "mid"))
 
-    with pytest.raises(pid.PidFileError):
+    with pytest.raises(pid.PidFileConfigurationError):
         pid.PidFile(pidname="mid/victim", piddir=piddir).create()
 
     assert oct(os.stat(victim).st_mode & 0o777) == oct(0o600)
     assert open(victim, "r").read() == "99999\n"
+    assert os.listdir(outside) == ["victim"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
@@ -843,23 +846,30 @@ def test_pid_chained_symlinked_piddir_works():
 def test_pid_parent_traversal_pidname_is_refused():
     # Documented behaviour change: pidname must not escape the pid directory.
     piddir = tempfile.mkdtemp()
-    with pytest.raises(pid.PidFileError):
+    with pytest.raises(pid.PidFileConfigurationError):
         pid.PidFile(pidname="../escaped", piddir=piddir).create()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
-def test_pid_parent_traversal_inside_piddir_works():
+def test_pid_parent_traversal_inside_piddir_is_refused():
+    # Documented behaviour change: "sub/../svc" used to resolve back inside
+    # piddir and work. It is now refused, because allowing any separator in
+    # pidname means allowing intermediates to be raced. Use pidname="svc".
     piddir = tempfile.mkdtemp()
     os.mkdir(os.path.join(piddir, "sub"))
 
-    with pid.PidFile(pidname="sub/../svc", piddir=piddir) as pidfile:
-        assert pidfile.filename is not None
-        assert os.path.realpath(pidfile.filename) == os.path.realpath(os.path.join(piddir, "svc.pid"))
+    with pytest.raises(pid.PidFileConfigurationError):
+        pid.PidFile(pidname="sub/../svc", piddir=piddir).create()
+
+    assert os.listdir(piddir) == ["sub"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_symlink_refusals_are_pidfileerror():
-    # All symlink refusals must share one catchable exception type.
+    # A symlink planted at the final pid file component is refused as a
+    # PidFileError. A pidname that reaches an intermediate directory is now a
+    # configuration error (raised before we ever touch the filesystem), which is
+    # deliberately not a PidFileError subclass -- see the class definition.
     piddir = tempfile.mkdtemp()
     outside = tempfile.mkdtemp()
     victim = os.path.join(outside, "victim")
@@ -871,7 +881,7 @@ def test_pid_symlink_refusals_are_pidfileerror():
         pid.PidFile(pidname="final", piddir=piddir).create()
 
     os.symlink(outside, os.path.join(piddir, "mid"))
-    with pytest.raises(pid.PidFileError):
+    with pytest.raises(pid.PidFileConfigurationError):
         pid.PidFile(pidname="mid/victim", piddir=piddir).create()
 
 
@@ -1055,3 +1065,251 @@ def test_pid_above_ceiling_is_rejected():
 
     with pytest.raises(pid.PidFileUnreadableError):
         pidfile.check()
+
+
+# --- single-component pidname and pinned directory (CWE-59, CWE-367) --------
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_pidname_with_path_splits_into_piddir():
+    # Convenience: a path-like pidname is split, so the name handed to the
+    # kernel is a single component that O_NOFOLLOW can fully guard.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname=os.path.join(piddir, "svc"), piddir=None)
+    pidfile.setup()
+
+    assert pidfile.piddir == piddir
+    assert pidfile._pidname == "svc.pid"
+    assert pidfile.filename == os.path.join(piddir, "svc.pid")
+
+    pidfile.create()
+    assert os.path.exists(pidfile.filename or "")
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_absolute_pidname_with_piddir_is_refused():
+    # os.path.join("/run", "/etc/svc.pid") silently discards "/run" and
+    # yields "/etc/svc.pid". Refusing is the only safe answer (CWE-22).
+    piddir = tempfile.mkdtemp()
+    outside = tempfile.mkdtemp()
+
+    pidfile = pid.PidFile(pidname=os.path.join(outside, "svc.pid"), piddir=piddir)
+    with pytest.raises(pid.PidFileConfigurationError):
+        pidfile.setup()
+
+    assert os.listdir(outside) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize("pidname", ["", ".", ".."])
+def test_pid_degenerate_pidname_is_refused(pidname):
+    # Without the dotpid postfix these would open the pid directory itself,
+    # or its parent, instead of naming a file inside it.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname=pidname, piddir=piddir, enforce_dotpid_postfix=False)
+    with pytest.raises(pid.PidFileConfigurationError):
+        pidfile.setup()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize("pidname", ["./", "../", "sub/../svc", "./svc"])
+def test_pid_path_like_pidname_is_refused_rather_than_normalised(pidname):
+    # A traversal inside piddir used to be accepted and quietly resolved
+    # ("sub/../svc" became "svc"). It is refused now: the name reaching the
+    # kernel must be exactly one component, with no normalisation step that a
+    # check and an open could disagree about (CWE-22).
+    piddir = tempfile.mkdtemp()
+    os.mkdir(os.path.join(piddir, "sub"))
+    pidfile = pid.PidFile(pidname=pidname, piddir=piddir)
+    with pytest.raises(pid.PidFileConfigurationError):
+        pidfile.setup()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize("pidname", ["", ".", ".."])
+def test_pid_degenerate_pidname_with_postfix_stays_contained(pidname):
+    # With the default postfix these become ordinary (if odd) single
+    # component names, so they are contained rather than refused.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname=pidname, piddir=piddir)
+    pidfile.setup()
+
+    assert pidfile._pidname not in ("", os.curdir, os.pardir)
+    assert not has_separator(pidfile._pidname or "")
+    assert pidfile.filename is not None
+    assert os.path.dirname(pidfile.filename) == piddir
+
+
+def test_has_separator_bare_filename():
+    assert not has_separator("svc")
+    assert not has_separator("svc-1")
+    assert not has_separator("")
+
+
+def test_has_separator_primary_separator():
+    assert has_separator("sub/svc")
+    assert has_separator("svc" + os.sep)
+    assert has_separator(os.sep + "svc")
+
+
+def test_has_separator_altsep(monkeypatch):
+    # Simulate Windows, where both separators are valid path separators.
+    monkeypatch.setattr(os, "sep", "/")
+    monkeypatch.setattr(os, "altsep", "\\")
+    assert has_separator("sub\\svc")
+
+
+def test_has_separator_altsep_none(monkeypatch):
+    # POSIX: os.altsep is None and must not crash or misfire.
+    monkeypatch.setattr(os, "altsep", None)
+    assert not has_separator("svc")
+    assert has_separator("a" + os.sep + "b")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_piddir_swapped_to_symlink_after_setup_is_contained():
+    # Regression for the reproduced O1 escape: the attacker replaces the whole
+    # pid directory with a symlink into a victim directory after setup().
+    base = tempfile.mkdtemp()
+    piddir = os.path.join(base, "run")
+    os.mkdir(piddir)
+    victim = os.path.join(base, "victim")
+    os.mkdir(victim)
+    os.chmod(victim, 0o700)
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+    pidfile.setup()
+
+    shutil.rmtree(piddir)
+    os.symlink(victim, piddir)
+
+    with pytest.raises(IOError):
+        pidfile.create()
+
+    assert os.listdir(victim) == []
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_symlinked_intermediate_swapped_after_setup_is_contained():
+    # Regression for the reproduced O1 escape: an intermediate directory is
+    # replaced by a symlink after setup(). With a single-component pidname
+    # there is no intermediate left in the open path to race over, so the
+    # attacker's symlink is never consulted.
+    base = tempfile.mkdtemp()
+    piddir = os.path.join(base, "run")
+    sub = os.path.join(piddir, "sub")
+    os.makedirs(sub)
+    victim = os.path.join(base, "victim")
+    os.mkdir(victim)
+    os.chmod(victim, 0o700)
+
+    pidfile = pid.PidFile(pidname="svc", piddir=sub)
+    pidfile.setup()
+
+    shutil.rmtree(sub)
+    os.symlink(victim, sub)
+
+    # Either the write lands in the pinned inode (the original directory, now
+    # unlinked) or the platform refuses it -- macOS reports ENOENT for an
+    # orphaned directory. Both are safe; what must never happen is that the
+    # pid file appears in the victim directory.
+    try:
+        pidfile.create()
+    except OSError:
+        pass
+    finally:
+        pidfile.close()
+
+    assert os.listdir(victim) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_close_does_not_remove_swapped_in_file():
+    # O9 / CWE-367: if our inode is moved aside and another file takes its
+    # name, close() must not delete the replacement. Unlinking by name would
+    # hand the attacker a delete primitive, so the name is only removed while
+    # it still refers to the inode we hold open.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+    pidfile.create()
+    assert pidfile.filename is not None
+
+    ours = pidfile.filename
+    planted = os.path.join(piddir, "planted")
+    os.rename(ours, planted)
+    with open(ours, "w") as fh:
+        fh.write("someone else\n")
+
+    pidfile.close()
+
+    assert os.path.exists(ours), "the swapped-in file must survive"
+    assert open(ours).read() == "someone else\n"
+
+
+def test_pid_close_removes_our_own_pidfile():
+    # The normal case still cleans up: the name still refers to our inode.
+    piddir = tempfile.mkdtemp()
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+    pidfile.create()
+    assert pidfile.filename is not None
+    assert os.path.exists(pidfile.filename)
+
+    pidfile.close()
+
+    assert not os.path.exists(pidfile.filename)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_create_close_cycles_leak_no_descriptors():
+    # The pinned directory descriptor is long lived, so it has to come back.
+    piddir = tempfile.mkdtemp()
+
+    def count_open_fds():
+        return len(os.listdir("/dev/fd")) if os.path.isdir("/dev/fd") else -1
+
+    baseline = count_open_fds()
+    if baseline < 0:
+        pytest.skip("/dev/fd is not available on this platform")
+
+    for _ in range(50):
+        pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+        pidfile.create()
+        pidfile.close()
+
+    assert count_open_fds() == baseline
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_failed_create_keeps_the_pin_contained():
+    # A refused create() must not drop the pinned directory descriptor, or a
+    # retry falls back to the path based open -- and after a directory swap
+    # that path now leads into the attacker's directory (CWE-59).
+    base = tempfile.mkdtemp()
+    piddir = os.path.join(base, "run")
+    os.mkdir(piddir)
+    victim = os.path.join(base, "victim")
+    os.mkdir(victim)
+    os.chmod(victim, 0o700)
+
+    holder = pid.PidFile(pidname="svc", piddir=piddir)
+    holder.create()
+
+    other = pid.PidFile(pidname="svc", piddir=piddir)
+    with pytest.raises(pid.PidFileAlreadyLockedError):
+        other.create()
+
+    shutil.rmtree(piddir)
+    os.symlink(victim, piddir)
+
+    # Retry after the swap: contained means it never appears in victim.
+    try:
+        other.create()
+    except OSError:
+        pass
+
+    assert os.listdir(victim) == []
+
+    holder.close()
+    other.close()
+    assert os.listdir(victim) == []

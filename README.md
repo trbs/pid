@@ -35,6 +35,15 @@ Callers that hardlink pid files on purpose can opt out with
 pid file is still refused when it is not a regular file or when it is owned by
 another user.
 
+The pid directory is pinned to a file descriptor once it has been validated.
+Later operations like open, stat and unlink happen relative to that descriptor,
+so a symlink swap of the directory after setup cannot redirect the pid file
+somewhere else.
+
+On Windows there is no `openat()`, so this descriptor relative containment is
+unavailable and the library falls back to a path based open. The symlink checks
+still apply, but they remain a check-then-use race there.
+
 Context Manager, Daemons and Logging
 ------------------------------------
 
