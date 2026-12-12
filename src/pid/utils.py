@@ -117,6 +117,55 @@ def lstat_or_none(path: str | bytes) -> os.stat_result | None:
         return None
 
 
+def make_pid_directory(path: str, mode: int | None) -> None:
+    """Create the pid directory and any missing parents with an explicit mode.
+
+    `os.makedirs()` applies its mode argument to the final component only, so
+    every intermediate directory it creates keeps the permissive default of
+    0o777 & ~umask (CWE-276).
+
+    Only the components this call actually creates are affected. A name that
+    already exists is left exactly as it is -- the library never re-modes a
+    directory it did not create -- and mkdir() still fails with EEXIST on a
+    symbolic link, so the symlink checks in _make_filename() keep seeing the
+    same filesystem state they saw before.
+
+    `mode` is a ceiling, not a floor: the process umask still removes bits from
+    it. Pass mode=None to fall back to the os.makedirs() default.
+    """
+    if mode is None:
+        os.makedirs(path)
+        return
+
+    # Walk up to the deepest name that already exists, in any form, then
+    # create forward from there. Stopping at the first existing name is what
+    # leaves a pre-existing ancestor untouched.
+    absolute = os.path.abspath(path)
+    missing: list[str] = []
+    ancestor = absolute
+    while not os.path.lexists(ancestor):
+        missing.append(ancestor)
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            break
+        ancestor = parent
+
+    if not missing:
+        # Nothing to create. os.makedirs() reports EEXIST here, including when
+        # the name is a symlink or a regular file.
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), absolute)
+
+    # Create the missing components in order, applying the mode to each.
+    for prefix in reversed(missing):
+        try:
+            os.mkdir(prefix, mode)
+        except FileExistsError:
+            # Directory already exists, which is fine.
+            if prefix == absolute:
+                # The final component is the one that os.makedirs() reports EEXIST on.
+                raise
+
+
 def pin_directory(path: str) -> int:
     """Return a descriptor pinned to the resolved inode of directory `path`.
 

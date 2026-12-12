@@ -25,6 +25,7 @@ from .utils import (
     has_separator,
     is_within_directory,
     lstat_or_none,
+    make_pid_directory,
     nofollow_errnos,
     pin_directory,
     supports_dir_fd,
@@ -35,6 +36,7 @@ from .utils import (
 
 DEFAULT_PID_DIR = determine_pid_directory()
 DEFAULT_CHMOD = 0o644
+DEFAULT_DIR_MODE = 0o755
 O_NOFOLLOW_ERRNOS = nofollow_errnos()
 PID_CHECK_EMPTY = "PID_CHECK_EMPTY"
 PID_CHECK_NOFILE = "PID_CHECK_NOFILE"
@@ -97,7 +99,8 @@ class PidFileBase(ContextDecorator):
         "pid", "pidname", "piddir", "enforce_dotpid_postfix",
         "register_term_signal_handler", "register_atexit", "filename",
         "fh", "lock_pidfile", "chmod", "uid", "gid", "force_tmpdir",
-        "allow_samepid", "allow_hardlink", "allow_foreign_owner", "encoding", "_logger",
+        "allow_samepid", "allow_hardlink", "allow_foreign_owner", "encoding",
+        "mkdir_mode", "_logger",
         "_is_setup", "_need_cleanup", "_piddir_fd", "_pidname",
         "_fh_identity",
     )
@@ -118,6 +121,7 @@ class PidFileBase(ContextDecorator):
         allow_hardlink: bool = False,
         allow_foreign_owner: bool = False,
         encoding: str = "utf-8",
+        mkdir_mode: int | None = DEFAULT_DIR_MODE,
     ):
         self.pidname = pidname
         self.piddir = piddir
@@ -133,6 +137,7 @@ class PidFileBase(ContextDecorator):
         self.allow_hardlink = allow_hardlink
         self.allow_foreign_owner = allow_foreign_owner
         self.encoding = encoding
+        self.mkdir_mode = mkdir_mode
 
         self.fh: TextIO | None = None
         self.filename: str | None = None
@@ -218,7 +223,7 @@ class PidFileBase(ContextDecorator):
         st = lstat_or_none(piddir)
         if st is None:
             try:
-                os.makedirs(piddir)
+                make_pid_directory(piddir, self.mkdir_mode)
             except OSError as exc:
                 if exc.errno != errno.EEXIST:
                     raise
@@ -525,9 +530,11 @@ class PidFileBase(ContextDecorator):
         st = os.fstat(self.fh.fileno())
         self._fh_identity = (st.st_ino, st.st_dev)
 
+        lock_success = False
         if self.lock_pidfile:
             try:
                 self._flock(self.fh.fileno())
+                lock_success = True
             except IOError as exc:
                 if not self.allow_samepid:
                     # Close our handle, but deliberately keep the pinned
@@ -544,6 +551,14 @@ class PidFileBase(ContextDecorator):
         check_result = self.check()
         if check_result == PID_CHECK_SAMEPID:
             return
+
+        if self.lock_pidfile and not lock_success:
+            # We failed to lock the file, but check() did not find our pid in
+            # it. That means another process has the lock and is running, so
+            # we cannot create a new pidfile.
+            fh, self.fh = self.fh, None
+            fh.close()
+            raise PidFileAlreadyLockedError("Pid file is locked by another process")
 
         self._chmod()
         self._chown()

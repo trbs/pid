@@ -40,6 +40,21 @@ Changelog
    (CWE-117), names beginning with a dot, reserved Windows device names, and
    names longer than 255 bytes now raise `PidFileConfigurationError` instead of
    producing a hidden, colliding or problematic pid file.
+- `allow_samepid=True` no longer writes a pid file it never locked (CWE-367).
+   The flag tolerates a failed lock so that repeated `create()` calls within one
+   process keep working, but that tolerance used to extend to the write: when
+   another process held the lock and the pid file did not name this process,
+   `create()` still truncated it and recorded its own pid, leaving two processes
+   each convinced it was the singleton and destroying the running owner's pid.
+   Such an attempt now raises `PidFileAlreadyLockedError` before the file is
+   modified, and its permissions are left untouched.
+- Directories the library creates are made with `mkdir_mode` (default
+   `pid.base.DEFAULT_DIR_MODE`, `0o755`) instead of the `0o777 & ~umask` that
+   `os.makedirs()` uses (CWE-276). Under a permissive umask that default left a
+   world-writable pid directory with no sticky bit, so another user who reached
+   it could rename or unlink the pid file inside. The mode now applies to every
+   level that is created, not just the last one, and never to a directory that
+   already existed. `mkdir_mode=None` restores the previous behaviour.
 
 3.0.5
 -----

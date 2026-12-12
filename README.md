@@ -9,6 +9,7 @@ PidFile class featuring:
 - stale detection
 - pidfile locking (fcntl)
 - chmod (default is 0o644)
+- mkdir_mode for created pid directories (default is 0o755)
 - chown
 - custom exceptions
 
@@ -89,6 +90,28 @@ portable. A `PidFileConfigurationError` is raised for names that:
 
 Names are measured in bytes, and the limit applies to the final component, so
 `PidFile(pidname="/run/foo/.hidden")` is refused for its file part.
+
+Pid directory modes
+-------------------
+
+When the pid directory does not exist yet, `pid` creates it. Every directory it
+creates is made with `mkdir_mode`, which defaults to `0o755`
+(`pid.base.DEFAULT_DIR_MODE`) instead of using the system umask (`0o777 & ~umask`).
+
+`0o755` keeps the directory world-readable, which is what lets another user
+read a pid file published there to monitor a service they do not own. To close
+that off, pass a stricter mode:
+
+```python
+PidFile(piddir="/var/run/myservice", mkdir_mode=0o700)
+```
+
+Two properties are worth knowing. The mode is a **ceiling, not a floor**, the
+process umask still removes bits, so this can never widen access and it applies
+to every level it creates. A directory that already existed is never changed:
+`pid` only ever sets the mode on directories it created itself.
+
+To use system default behaviour for creating directories set `mkdir_mode=None`.
 
 Context Manager, Daemons and Logging
 ------------------------------------
@@ -196,6 +219,10 @@ Windows and none of the maintainers work on that platform, so the Windows
 specific code paths -- `msvcrt` based locking, the `psutil` based process check
 and the platform specific pid file locations -- are not validated before a
 release.
+
+Windows has no POSIX permission bits, so a non-default `chmod`, `chown` or
+`mkdir_mode` is refused there with `PidFileConfigurationError` rather than
+silently ignored, as is `allow_samepid`.
 
 The code is shipped in the hope that it works and we do appreciate issue
 reports from Windows users, but please expect rough edges and be prepared to

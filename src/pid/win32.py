@@ -3,7 +3,7 @@ from typing import Any, TextIO
 import msvcrt  # NOQA
 # Using psutil library for windows instead of os.kill call
 import psutil  # type: ignore[import-untyped]
-from .base import DEFAULT_CHMOD, PidFileBase
+from .base import DEFAULT_CHMOD, DEFAULT_DIR_MODE, PidFileBase
 from .exceptions import (
     PidFileAlreadyRunningError,
     PidFileConfigurationError,
@@ -22,6 +22,9 @@ class PidFile(PidFileBase):
 
         if self.uid >= 0 or self.gid >= 0:
             raise PidFileConfigurationError("chown is not supported on non-POSIX systems")
+
+        if self.mkdir_mode is not None and self.mkdir_mode != DEFAULT_DIR_MODE:
+            raise PidFileConfigurationError("mkdir_mode is not supported on non-POSIX systems")
 
     def _inner_check(self, fh: TextIO) -> str:
         # Try to read from file to check if it is locked by the same process

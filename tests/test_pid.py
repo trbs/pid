@@ -11,12 +11,13 @@ import tempfile
 import textwrap
 import pytest
 from contextlib import contextmanager
-from subprocess import run
+from subprocess import run, Popen, PIPE
 from unittest.mock import patch
 
 import pid
+from pid.base import DEFAULT_DIR_MODE
 from pid.exceptions import PidFileConfigurationError
-from pid.utils import PID_T_MAX, PIDNAME_MAX, has_separator, validate_pidname
+from pid.utils import PID_T_MAX, PIDNAME_MAX, has_separator, make_pid_directory, validate_pidname
 
 pid.DEFAULT_PID_DIR = tempfile.gettempdir()
 
@@ -175,6 +176,21 @@ def test_pid_chmod_win32():
     with pytest.raises(pid.PidFileConfigurationError):
         with pid.PidFile(chmod=0o600):
             pass
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only runs on windows")
+def test_pid_mkdir_mode_win32():
+    # Windows has no POSIX permission bits, so a tightened mkdir_mode must be
+    # rejected instead of silently ignored.
+    with pytest.raises(pid.PidFileConfigurationError):
+        with pid.PidFile(mkdir_mode=0o700):
+            pass
+
+    # The default, and the explicit opt-out, stay accepted.
+    with pid.PidFile():
+        pass
+    with pid.PidFile(mkdir_mode=None):
+        pass
 
 
 def test_pid_already_locked():
@@ -2204,3 +2220,325 @@ def test_validate_pidname_raises_the_configuration_error(pidname):
     # between the two modules.
     with pytest.raises(PidFileConfigurationError):
         validate_pidname(pidname)
+
+
+# --- O8: allow_samepid must not double as permission to write -----------------
+
+
+@contextmanager
+def foreign_lock_holder(path):
+    """Hold an exclusive flock on `path` in a separate process.
+
+    The holder is a real second process, so the lock it takes is a real
+    contention we have to lose. It writes nothing, which is what makes the
+    window interesting: a pid file can be locked while it is still empty or
+    still naming a pid that has since died.
+    """
+    script = textwrap.dedent(f"""
+        import os, sys, time, fcntl
+        fd = os.open({str(path)!r}, os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        sys.stdout.write("locked\\n")
+        sys.stdout.flush()
+        time.sleep(60)
+    """)
+    proc = Popen([sys.executable, "-c", script], stdout=PIPE, stderr=PIPE, text=True)
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+    ready = proc.stdout.readline()
+    # An empty read means the holder died before locking; fail loudly rather
+    # than letting the rest of the test observe a race that never existed.
+    assert ready.strip() == "locked", f"lock holder did not start: {proc.stderr.read()!r}"
+    try:
+        yield proc
+    finally:
+        proc.terminate()
+        proc.wait()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize("contents", ["", f"{PID_T_MAX - 1}\n"])
+def test_create_with_allow_samepid_refuses_to_write_when_another_process_holds_the_lock(tmp_path, contents):
+    # allow_samepid=True tolerates a failed flock() so that repeated create()
+    # calls inside one process keep working. That tolerance must not also
+    # authorize a write: when the lock is held elsewhere and the file does not
+    # name us, writing would claim the singleton and overwrite the live owner's
+    # pid (CWE-367). The empty case is the realistic one -- it is the window
+    # between another process taking the lock and it getting round to writing.
+    piddir = str(tmp_path)
+    path = os.path.join(piddir, "svc.pid")
+    with open(path, "w") as fh:
+        fh.write(contents)
+
+    with foreign_lock_holder(path):
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir, allow_samepid=True)
+        with pytest.raises(pid.PidFileAlreadyLockedError):
+            pidfile.create()
+
+        # Nothing was written, so the owner's bytes are exactly as they were.
+        assert open(path, "r").read() == contents
+        # And we left no claim behind: no handle, and no cleanup pending that
+        # would delete a pid file we never owned.
+        assert pidfile.fh is None
+        assert pidfile._need_cleanup is False
+
+        pidfile.close()
+        assert os.path.exists(path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_refused_create_does_not_chmod_a_file_another_process_holds(tmp_path):
+    # The guard has to come before _chmod() and _chown(), not merely before the
+    # write. Changing the permissions of a pid file that another process holds
+    # the lock on is acting on a file we do not own, so the mode must be
+    # exactly what we found. A non-default chmod is required to observe this:
+    # at the default 0o644 the call would be indistinguishable from a no-op.
+    piddir = str(tmp_path)
+    path = os.path.join(piddir, "svc.pid")
+    with open(path, "w") as fh:
+        fh.write(f"{PID_T_MAX - 1}\n")
+    os.chmod(path, 0o640)
+
+    with foreign_lock_holder(path):
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir, allow_samepid=True, chmod=0o600)
+        with pytest.raises(pid.PidFileAlreadyLockedError):
+            pidfile.create()
+
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+        assert open(path, "r").read() == f"{PID_T_MAX - 1}\n"
+        pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_create_with_allow_samepid_still_allows_the_same_process(tmp_path):
+    # The guard must not break the reason allow_samepid exists. A process that
+    # already holds the lock may create() again, both with the same object and
+    # with a second object naming the same file.
+    piddir = str(tmp_path)
+    first = pid.PidFile(pidname="svc.pid", piddir=piddir, allow_samepid=True)
+    first.create()
+    first.create()
+    assert first.filename is not None
+    assert open(first.filename, "r").read() == f"{os.getpid()}\n"
+
+    second = pid.PidFile(pidname="svc.pid", piddir=piddir, allow_samepid=True)
+    second.create()
+    assert second.check() == pid.PID_CHECK_SAMEPID
+
+    second.close()
+    first.close()
+    assert os.listdir(piddir) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_create_without_lock_pidfile_still_writes_through_a_foreign_lock(tmp_path):
+    # lock_pidfile=False opts out of locking altogether, so the guard does not
+    # apply and create() proceeds. Pinning the opt-out stays honoured.
+    piddir = str(tmp_path)
+    path = os.path.join(piddir, "svc.pid")
+    with open(path, "w") as fh:
+        fh.write(f"{PID_T_MAX - 1}\n")
+
+    with foreign_lock_holder(path):
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir, lock_pidfile=False)
+        pidfile.create()
+        assert open(path, "r").read() == f"{os.getpid()}\n"
+        pidfile.close()
+
+
+@contextmanager
+def process_umask(umask):
+    # umask is process-wide, so these tests must put it back exactly as they
+    # found it even when an assertion fails mid-flight.
+    previous = os.umask(umask)
+    try:
+        yield previous
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_make_pid_directory_modes_every_created_level(tmp_path):
+    # os.makedirs() applies its mode to the final component only, which leaves
+    # intermediates at 0o777 & ~umask. Every level we create must get the mode.
+    target = os.path.join(str(tmp_path), "a", "b", "c")
+    with process_umask(0o000):
+        make_pid_directory(target, 0o755)
+
+    for depth in range(1, 4):
+        created = os.path.join(str(tmp_path), *["a", "b", "c"][:depth])
+        assert oct(os.lstat(created).st_mode & 0o777) == oct(0o755), created
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_make_pid_directory_never_remodes_an_existing_directory(tmp_path):
+    # A directory that was already there is not ours to re-mode.
+    preexisting = os.path.join(str(tmp_path), "pre")
+    with process_umask(0o000):
+        os.mkdir(preexisting, 0o777)
+        make_pid_directory(os.path.join(preexisting, "child"), 0o755)
+
+    assert oct(os.lstat(preexisting).st_mode & 0o777) == oct(0o777)
+    assert oct(os.lstat(os.path.join(preexisting, "child")).st_mode & 0o777) == oct(0o755)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_make_pid_directory_umask_still_narrows_the_mode(tmp_path):
+    # mode is a ceiling, not a floor: a tight umask must keep winning, so this
+    # can never widen access compared to what os.makedirs() would have given.
+    target = os.path.join(str(tmp_path), "tight")
+    with process_umask(0o077):
+        make_pid_directory(target, 0o755)
+
+    assert oct(os.lstat(target).st_mode & 0o777) == oct(0o700)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_make_pid_directory_none_restores_the_makedirs_default(tmp_path):
+    # The documented escape hatch: mode=None has to behave exactly like the
+    # permissive os.makedirs() call this code used to make.
+    target = os.path.join(str(tmp_path), "legacy", "deep")
+    with process_umask(0o000):
+        make_pid_directory(target, None)
+
+    assert oct(os.lstat(os.path.join(str(tmp_path), "legacy")).st_mode & 0o777) == oct(0o777)
+    assert oct(os.lstat(target).st_mode & 0o777) == oct(0o777)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize("existing", ["dir", "file", "symlink", "broken_symlink"])
+def test_make_pid_directory_reports_eexist_like_makedirs(tmp_path, existing):
+    # The caller catches EEXIST to go and inspect whatever appeared, so the
+    # helper has to raise it in exactly the same situations os.makedirs() does.
+    if existing == "dir":
+        path = os.path.join(str(tmp_path), "d")
+        os.mkdir(path)
+    elif existing == "file":
+        path = os.path.join(str(tmp_path), "f")
+        with open(path, "w") as fh:
+            fh.write("")
+    elif existing == "symlink":
+        path = os.path.join(str(tmp_path), "l")
+        os.symlink(os.path.join(str(tmp_path), "d"), path)
+    else:
+        path = os.path.join(str(tmp_path), "b")
+        os.symlink(os.path.join(str(tmp_path), "gone"), path)
+
+    expected = None
+    try:
+        os.makedirs(path)
+    except OSError as exc:
+        expected = exc.errno
+
+    with pytest.raises(OSError) as raised:
+        make_pid_directory(path, 0o755)
+    assert raised.value.errno == expected == errno.EEXIST
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_make_pid_directory_leaves_a_stolen_intermediate_alone(tmp_path):
+    # Losing the mkdir race for an intermediate is not an error, and the
+    # winner's mode must survive -- we only ever mode what we created.
+    mid = os.path.join(str(tmp_path), "mid")
+    leaf = os.path.join(mid, "leaf")
+    real_lexists = os.path.lexists
+    stolen = {"done": False}
+
+    def fake_lexists(path):
+        if path == mid and not stolen["done"]:
+            stolen["done"] = True
+            os.mkdir(mid, 0o777)
+        return real_lexists(path)
+
+    with process_umask(0o000):
+        with patch("os.path.lexists", side_effect=fake_lexists):
+            make_pid_directory(leaf, 0o755)
+
+    assert oct(os.lstat(mid).st_mode & 0o777) == oct(0o777)
+    assert oct(os.lstat(leaf).st_mode & 0o777) == oct(0o755)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_auto_created_piddir_is_not_world_writable(tmp_path):
+    # The actual O4 regression: under a permissive umask the auto-created pid
+    # directory used to land at 0o777 with no sticky bit, which lets any user
+    # who reaches it rename or unlink the pid file inside.
+    piddir = os.path.join(str(tmp_path), "run", "myservice")
+    with process_umask(0o000):
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir)
+        pidfile.create()
+
+    try:
+        for depth in range(1, 3):
+            created = os.path.join(str(tmp_path), *["run", "myservice"][:depth])
+            mode = os.lstat(created).st_mode & 0o777
+            assert not mode & stat.S_IWOTH, f"{created} is world-writable: {oct(mode)}"
+            assert oct(mode) == oct(DEFAULT_DIR_MODE), created
+    finally:
+        pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_mkdir_mode_flag_is_honoured(tmp_path):
+    piddir = os.path.join(str(tmp_path), "strict", "nested")
+    with process_umask(0o000):
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir, mkdir_mode=0o700)
+        pidfile.create()
+    try:
+        for depth in range(1, 3):
+            created = os.path.join(str(tmp_path), *["strict", "nested"][:depth])
+            assert oct(os.lstat(created).st_mode & 0o777) == oct(0o700), created
+    finally:
+        pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_mkdir_mode_none_flag_restores_permissive_default(tmp_path):
+    piddir = os.path.join(str(tmp_path), "legacy")
+    with process_umask(0o000):
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir, mkdir_mode=None)
+        pidfile.create()
+    try:
+        assert oct(os.lstat(piddir).st_mode & 0o777) == oct(0o777)
+    finally:
+        pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_mkdir_mode_does_not_change_the_pid_file_mode(tmp_path):
+    # The directory mode must not leak into the file mode: monitoring another
+    # user's service still depends on the file being world-readable.
+    piddir = os.path.join(str(tmp_path), "mixed")
+    with process_umask(0o000):
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir)
+        pidfile.create()
+    assert pidfile.filename is not None
+    try:
+        assert oct(os.lstat(piddir).st_mode & 0o777) == oct(DEFAULT_DIR_MODE)
+        assert oct(os.lstat(pidfile.filename).st_mode & 0o777) == oct(pid.base.DEFAULT_CHMOD)
+    finally:
+        pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_make_pid_directory_reports_eexist_when_the_leaf_appears_mid_race(tmp_path):
+    # The lexists walk and the mkdir are not atomic. If the leaf appears in
+    # between -- as a symlink, which is the interesting case -- the helper has
+    # to report EEXIST exactly like os.makedirs() does, so that the caller goes
+    # and lstat()s what is really there instead of assuming it created a
+    # directory of its own.
+    leaf = os.path.join(str(tmp_path), "planted")
+    real_mkdir = os.mkdir
+
+    def racing_mkdir(path, *args, **kwargs):
+        if os.path.abspath(path) == leaf:
+            os.symlink(os.path.join(str(tmp_path), "elsewhere"), leaf)
+            raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), leaf)
+        return real_mkdir(path, *args, **kwargs)
+
+    with patch("os.mkdir", side_effect=racing_mkdir):
+        with pytest.raises(OSError) as raised:
+            make_pid_directory(leaf, 0o755)
+
+    assert raised.value.errno == errno.EEXIST
+    assert os.path.islink(leaf)
