@@ -25,3 +25,7 @@ class PidFileAlreadyLockedError(PidFileError):
 
 class PidFilePermissionError(PidFileError):
     """Raised when the pid file is refused because of who owns it."""
+
+
+class PidFileHandleClosedError(PidFileError):
+    """Raised when the handle or pinned file descriptor needed to reach the pid file is gone."""

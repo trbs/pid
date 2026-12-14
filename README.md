@@ -8,10 +8,12 @@ PidFile class featuring:
 
 - stale detection
 - pidfile locking (fcntl)
-- chmod (default is 0o644)
+- mode for the pid file (default is 0o644)
 - mkdir_mode for created pid directories (default is 0o755)
 - chown
 - custom exceptions
+- immutable configuration
+- pid directory pinning
 
 Examples
 --------
@@ -91,12 +93,20 @@ portable. A `PidFileConfigurationError` is raised for names that:
 Names are measured in bytes, and the limit applies to the final component, so
 `PidFile(pidname="/run/foo/.hidden")` is refused for its file part.
 
+Pid file mode
+-------------
+
+The pid file itself is created with `mode`, which defaults to `0o644`
+(`pid.config.DEFAULT_MODE`). The file is opened 0o600 and only widened once the
+pid owns it. Pass `mode=None` to skip the chmod and leave the file at system
+default permissions.
+
 Pid directory modes
 -------------------
 
-When the pid directory does not exist yet, `pid` creates it. Every directory it
-creates is made with `mkdir_mode`, which defaults to `0o755`
-(`pid.base.DEFAULT_DIR_MODE`) instead of using the system umask (`0o777 & ~umask`).
+When the pid directory does not exist yet, `create()` makes it. Every directory
+it creates is made with `mkdir_mode`, which defaults to `0o755`
+(`pid.config.DEFAULT_DIR_MODE`) instead of using the system umask (`0o777 & ~umask`).
 
 `0o755` keeps the directory world-readable, which is what lets another user
 read a pid file published there to monitor a service they do not own. To close
@@ -124,47 +134,136 @@ import os
 
 with PidFile('foo') as p:
     print(p.pidname) # -> 'foo'
-    print(p.piddir) # -> '/var/run' But you can modify it when initialize PidFile.
+    print(p.piddir) # -> '/var/run'
     print(os.listdir('/var/run')) # -> ['foo.pid']
 
 # pid file will delete after 'with' literal.
 ```
 
-Logging to file is also possible when using PidFile with a daemon context manager
-(e.g. [python-daemon](https://pypi.python.org/pypi/python-daemon/)). This requires some care in
-handling the open files when the daemon starts to avoid closing them, which causes problems with the
-logging. In particular, the open handlers should be preserved:
+Immutable configuration
+----------------------
+
+All of the options that decide *where* the pid file is written and *how* the
+instance behaves are settled at construction, on a frozen `PidFileConfig`
+reachable as `PidFile.config`. The instance itself only exposes `config`, `pid`,
+`filename`, `pidname` and `piddir`, and those are read-only:
 
 ```python
-import sys
-import logging
-import logging.config
+pidfile = PidFile("foo")
+pidfile.piddir = "/tmp/elsewhere"   # AttributeError: read-only
+pidfile.config.encoding             # 'utf-8'
+```
 
+Construct a new `PidFile` if any change to the configuration is needed.
+
+Instantiating PidFile is eager about *resolving*, it works out the location and
+validates the configuration, so a bad configuration raises where the object is
+constructed instead of at some later `create()`. It is not eager about
+*writing*: by default before actually creating the pidfile it will never
+create `piddir` nor register the TERM handler or the `atexit` hook. Pass
+`lazy=True` to defer even the resolution until the pidfile is read or created.
+
+When `piddir` already exists, a fresh PidFile object validates and pins it, so
+even a read-only `check()` keeps the containment guarantee of every later
+operation. When it is missing, both creating it and pinning it happen at `create()`.
+
+Checking whether a service is running therefore never touches the filesystem:
+
+```python
+PidFile("/run/some/service.pid").check()   # -> 'PID_CHECK_NOFILE', no mkdir
+```
+
+It is possible to force creating the missing directory and pinning it right away
+by passing `create_piddir_on_setup=True`.
+
+The **pid number** is the one value that is *not* frozen at construction: it
+is resolved when the file is created, so a process that forks after building
+the `PidFile` records the pid of whoever owns the file.
+
+Pinning the pid directory
+-------------------------
+
+`piddir_pinning` decides how the directory containing the pidfile is anchored.
+It takes a `PinningPolicy` or the equivalent string, and is reported back as
+the canonical `PinningPolicy` actually in force:
+
+| Value | Behaviour |
+| --- | --- |
+| `auto` | Sets `repin` if `os.supports_dir_fd` is supported, `disabled` where it is not.  **The default.** |
+| `strict` | Pin once and never re-acquire. A forked child that lost the descriptor or if otherwise closed raises `PidFileHandleClosedError`. |
+| `repin` | Pin, and re-acquire in a forked child if the inherited descriptor turned out to be closed. |
+| `disabled` | Never pin; resolve the path on every operation. |
+
+Pinning happens at setup when `piddir` already exists, and otherwise at the
+`create()` that first creates it.  Under `strict`, a directory that is absent
+at open time is refused with `PidFileHandleClosedError` rather than opened by
+its path; `check()` on a missing directory still returns `'PID_CHECK_NOFILE'`.
+
+```python
+from pid import PidFile, PinningPolicy
+
+pidfile = PidFile("foo", piddir_pinning=PinningPolicy.STRICT)
+pidfile.config.piddir_pinning       # <PinningPolicy.STRICT: 'strict'>
+str(pidfile.config.piddir_pinning)  # 'strict'
+```
+
+`repin` is what makes forking (e.g. the daemon flow below) work without listing
+the pin in `files_preserve`: a forked child re-acquires the descriptor and
+verifies it against the directory inode recorded at setup, so a directory
+removed and replaced with a symlink in between is refused rather than adopted.
+A fork that inherits a live descriptor keeps it rather than opening a second one.
+
+`strict` is the hardened choice when the process does not fork. Nothing after
+setup consults the path again, which is both the strongest guarantee and the
+easiest to audit.
+
+`disabled` keeps no director descriptor open and survives any amount of forking,
+but it re-traverses the path every time and gives up the containment guarantee.
+
+Fork safety
+-----------
+
+A forked child inherits the `PidFile` object, its open descriptors and its
+`atexit` registration. The library therefore disarms cleanup in the child
+and records the pid that created the file. Removal is refused unless the process
+asking for it is the one that created the file, so a child cannot delete the
+parent's pid file even when it asks for cleanup explicitly:
+
+```python
+pidfile = PidFile("worker")
+pidfile.create()          # records this process as the owner
+
+if os.fork() == 0:
+    ...
+    pidfile.close(cleanup=True)   # refused: the parent owns the file
+    ...
+```
+
+A child that wants a pid file of its own makes one with `create()`, which
+takes ownership and re-arms cleanup for that child. That file is then the
+child's to remove, and the parent's is still untouched.
+
+PEP 3143 - Standard daemon process library
+-------------------------------------------
+
+It is also possible to PidFile with a daemon context manager
+(e.g. [python-daemon](https://pypi.python.org/pypi/python-daemon/)).
+
+The daemon context manager closes inherited descriptors when it forks, so
+anything the `PidFile` holds would normally have to be listed in
+`files_preserve`. With the default `piddir_pinning="repin"` that is no longer
+needed for the pin as the child re-acquires it.
+
+```python
 import daemon
 from pid import PidFile
 
-logging.config.fileConfig(fname="logging.conf", disable_existing_loggers=False)
-log = logging.getLogger(__name__)
-
 PIDNAME = "/tmp/mydaemon.pid"
 
-def get_logging_handles(logger):
-    handles = []
-    for handler in logger.handlers:
-        handles.append(handler.stream.fileno())
-    if logger.parent:
-        handles += get_logging_handles(logger.parent)
-    return handles
-
 def daemonize():
-    file_preserve = get_logging_handles(logging.root)
     pid_file = PidFile(pidname=PIDNAME)
 
-    with daemon.DaemonContext(stdout=sys.stdout,
-                              stderr=sys.stderr,
-                              stdin=sys.stdin,
-                              pidfile=_pid_file,
-                              files_preserve=files_preserve):
+    with daemon.DaemonContext(pidfile=pid_file):
 
         run_daemon_job()
     print("DONE!")
@@ -172,8 +271,6 @@ def daemonize():
 if __name__ == "__main__":
     daemonize()
 ```
-
-This assumes a `logging.conf` file has been created, see e.g. [basic tutorial](https://docs.python.org/3/howto/logging.html#logging-basic-tutorial) for logging.
 
 Decorator
 ---------
@@ -191,8 +288,8 @@ if __name__ == "__main__":
     main()
 ```
 
-The decorator has to be *called*, `@pidfile()` and not `@pidfile`. Arguments are
-forwarded to `PidFile`, so `@pidfile("worker")` is the same as
+Note; The decorator has to be *called*, `@pidfile()` and not `@pidfile`.
+Arguments are forwarded to `PidFile`, so `@pidfile("worker")` is the same as
 `@pidfile(pidname="worker")`.
 
 Exception Order
@@ -217,16 +314,22 @@ CI runs on Linux and macOS (including PyPy) via GitHub Actions. The win32
 implementation (`pid.win32`) is untested by the developers. CI does not run on
 Windows and none of the maintainers work on that platform, so the Windows
 specific code paths -- `msvcrt` based locking, the `psutil` based process check
-and the platform specific pid file locations -- are not validated before a
+and the platform specific pid file locations, are not validated before a
 release.
 
-Windows has no POSIX permission bits, so a non-default `chmod`, `chown` or
-`mkdir_mode` is refused there with `PidFileConfigurationError` rather than
-silently ignored, as is `allow_samepid`.
+Windows has no POSIX permission bits, so a non-default `mode`, `chown` or
+`mkdir_mode` is refused with `PidFileConfigurationError` rather than silently
+ignored, as is `allow_samepid`.
+
+There is no `dir_fd` on Windows, so pinning is impossible: `piddir_pinning="auto"`
+resolves to `disabled` and the pid file is reached by path. Passing `strict` or
+`repin` there is refused with `PidFileConfigurationError`, since the guarantee
+they ask for cannot be honoured; use `auto` or `disabled` in configuration that
+has to run on Windows.
 
 The code is shipped in the hope that it works and we do appreciate issue
 reports from Windows users, but please expect rough edges and be prepared to
-help debug a report.
+help debug any issue report.
 
 Development
 -----------
@@ -241,33 +344,3 @@ uv run ruff check .     # lint
 uv build                # build sdist and wheel
 tox                     # run the tox env matrix (needs tox installed)
 ```
-
-Behaviour
----------
-
-Changes in version 2.0.0 and going forward:
-
-- pid is now friendly with daemon context managers such as
-  [python-daemon](https://pypi.python.org/pypi/python-daemon/) where
-  the PidFile context manager is passed as a parameter. The
-  new corrected behaviour will ensure the process environment is
-  determined at the time of acquiring/checking the lock. Prior
-  behaviour would determine the process environment when
-  instancing the class which may result in incorrect determination
-  of the PID in the case of a process forking after instancing
-  PidFile.
-
-- Cleanup of pidfile on termination is done using `atexit` module.
-  The default SIGTERM handler doesn't cleanly exit and therefore
-  the atexit registered functions will not execute. A custom
-  handler which triggers the atexit registered functions for cleanup
-  will override the default SIGTERM handler. If a prior signal handler
-  has been configured, then it will not be overridden.
-
-- Cleanup also happens when the `PidFile` instance is destroyed, so a
-  pidfile that is never explicitly closed does not hold on to the
-  descriptor pinned to the pid directory. To make that possible the
-  `atexit` handler refers to the instance weakly, which means the
-  instance must not be relied upon to stay alive until exit. Passing
-  `register_atexit=False` skips the exit handler, but resources are
-  still released when the instance is destroyed.

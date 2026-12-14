@@ -7,23 +7,64 @@ import sys
 import errno
 import signal
 import weakref
+import warnings
 import tempfile
 import textwrap
 import pytest
+import contextlib
 from contextlib import contextmanager
 from subprocess import run, Popen, PIPE
 from unittest.mock import patch
 
 import pid
-from pid.base import DEFAULT_DIR_MODE
+from pid.config import DEFAULT_DIR_MODE, DEFAULT_MODE
 from pid.exceptions import PidFileConfigurationError
-from pid.utils import PID_T_MAX, PIDNAME_MAX, has_separator, make_pid_directory, validate_pidname
+from pid.utils import (
+    PID_T_MAX,
+    PIDNAME_MAX,
+    foreign_caller_stacklevel,
+    has_separator,
+    make_pid_directory,
+    symlink_is_trusted,
+    trusted_uids,
+    validate_pidname,
+)
 
 pid.DEFAULT_PID_DIR = tempfile.gettempdir()
 
 if sys.platform == "win32":
     # Fix backslashes on windows to properly execute "run" command
     pid.DEFAULT_PID_DIR = pid.DEFAULT_PID_DIR.replace("\\", "/")
+
+
+def _fh(pidfile):
+    """The open pid file handle, or None."""
+    return getattr(pidfile, "_PidFileBase__fh")
+
+
+def _fh_identity(pidfile):
+    """The (ino, dev) the handle was opened on."""
+    return getattr(pidfile, "_PidFileBase__fh_identity")
+
+
+def _pin_fd(pidfile):
+    """The pinned pid directory descriptor, or None."""
+    return getattr(pidfile, "_PidFileBase__piddir_fd")
+
+
+def _pin_identity(pidfile):
+    """The (ino, dev) the pid directory was pinned to."""
+    return getattr(pidfile, "_PidFileBase__piddir_identity")
+
+
+def _pidname(pidfile):
+    """The resolved file name component, or None before setup."""
+    return getattr(pidfile, "_PidFileBase__pidname")
+
+
+def _need_cleanup(pidfile):
+    """Whether close() still owes an unlink."""
+    return getattr(pidfile, "_PidFileBase__need_cleanup")
 
 
 @contextmanager
@@ -164,17 +205,88 @@ def test_pid_supply_term_signal_handler():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
-def test_pid_chmod():
-    with pid.PidFile(chmod=0o600) as pidfile:
+def test_pid_mode():
+    with pid.PidFile(mode=0o600) as pidfile:
         pass
     assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_chmod_is_a_deprecated_alias_for_mode():
+    # `chmod` is the old name for `mode`. It keeps working, folds into the
+    # canonical `mode`, and warns so callers migrate before it is removed.
+    with pytest.warns(DeprecationWarning, match="chmod option is deprecated"):
+        pidfile = pid.PidFile(pidname="alias", chmod=0o600)
+    assert pidfile.config.mode == 0o600
+    assert pidfile.config.chmod == 0o600
+    pidfile.close()
+
+    # `chmod=None` is meaningful: it means "do not chmod", so it must survive
+    # the alias rather than falling back to the 0o644 default.
+    with pytest.warns(DeprecationWarning, match="chmod option is deprecated"):
+        pidfile = pid.PidFile(pidname="alias", chmod=None)
+    assert pidfile.config.mode is None
+    pidfile.close()
+
+    # Supplying both names with different values is a half-finished migration
+    # and is refused instead of silently preferring one. `mode=None` counts as
+    # a value here, since it deliberately means "do not chmod".
+    for other in (0o700, None):
+        with pytest.warns(DeprecationWarning, match="chmod option is deprecated"):
+            with pytest.raises(pid.PidFileConfigurationError, match="Cannot specify both"):
+                pid.PidFile(pidname="alias", mode=0o600, chmod=other)
+
+    # The canonical spelling must not warn.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
+        pidfile = pid.PidFile(pidname="alias", mode=0o600)
+        assert pidfile.config.mode == 0o600
+        pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_chmod_deprecation_is_attributed_to_the_caller():
+    # The warning exists to tell the caller which line to change, so it has to
+    # name this file. Attributing it to base.py would send people into the
+    # library instead of their own code.
+    with pytest.warns(DeprecationWarning, match="chmod option is deprecated") as record:
+        pidfile = pid.PidFile(pidname="alias", chmod=0o600)
+    pidfile.close()
+
+    filenames = [os.path.basename(str(warning.filename)) for warning in record]
+    assert filenames == ["test_pid.py"]
+
+
+def test_foreign_caller_stacklevel_skips_package_frames():
+    # Called straight from here, the caller is the very next frame up.
+    assert foreign_caller_stacklevel() == 1
+
+    # A chain whose frames look like they belong to the package must be walked
+    # through, not stopped at. The two simulated frames count as ours, so the
+    # level has to land on this module, three frames up.
+    source = textwrap.dedent("""
+        def inner():
+            level = foreign_caller_stacklevel()
+            # Resolved the way warnings.warn() resolves a stacklevel, so this
+            # names the frame the level actually points at.
+            return level, sys._getframe(level - 1).f_globals["__name__"]
+
+        def outer():
+            return inner()
+    """)
+    namespace = {"foreign_caller_stacklevel": foreign_caller_stacklevel, "sys": sys, "__name__": "pid.simulated"}
+    exec(source, namespace)
+
+    level, module = namespace["outer"]() # type: ignore
+    assert level == 3
+    assert module == __name__
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="only runs on windows")
-def test_pid_chmod_win32():
+def test_pid_mode_win32():
     with pytest.raises(pid.PidFileConfigurationError):
-        with pid.PidFile(chmod=0o600):
+        with pid.PidFile(mode=0o600):
             pass
 
 
@@ -308,10 +420,10 @@ def test_pid_decorator_already_locked():
 def test_pid_already_closed():
     pidfile = pid.PidFile()
     pidfile.create()
-    assert pidfile.fh is not None
+    assert _fh(pidfile) is not None
 
     try:
-        pidfile.fh.close()
+        _fh(pidfile).close()
     finally:
         pidfile.close()
     assert pidfile.filename is not None
@@ -473,6 +585,10 @@ def test_pid_raises_already_running_when_samepid_and_two_different_pids(mock_kil
             pidfile_proc2.create()
 
     finally:
+        # A real process keeps the same pid for its whole lifetime, and
+        # _remove_pidfile() relies on that to refuse a forked child, so the
+        # mocked pid is back to the owner's value before closing.
+        mock_getpid.return_value = 1
         pidfile_proc1.close()
         pidfile_proc2.close()
 
@@ -513,14 +629,6 @@ def test_pid_custom_term_signal():
 
     assert pidfile.filename is not None
     assert not os.path.exists(pidfile.filename)
-
-
-# def test_pid_unknown_term_signal():
-#     # Not sure how to properly test this when signal.getsignal returns None
-#     #  - perhaps by writing a C extension which might get ugly
-#     #
-#     with pid.PidFile():
-#         assert signal.getsignal(signal.SIGTERM) == None
 
 
 def test_double_close_race_condition():
@@ -573,6 +681,29 @@ def test_pid_contextdecorator_already_locked():
     test_decorator()
 
 
+def test_pid_contextdecorator_preserves_metadata_and_reuses_instance(tmp_path):
+    # __call__ is declared directly on PidFileBase now, so functools.wraps and
+    # the enter/exit of this same instance have to be asserted explicitly.
+    pidfile = pid.PidFile(pidname="decorator", piddir=str(tmp_path))
+    filename = pidfile.filename
+    assert filename is not None
+
+    @pidfile
+    def decorated(value):
+        """Docstring to preserve."""
+        assert os.path.exists(filename)
+        return value * 2
+
+    assert decorated.__name__ == "decorated"
+    assert decorated.__doc__ == "Docstring to preserve."
+
+    assert decorated(21) == 42
+    # The instance is entered, not recreated, so it is reusable.
+    assert decorated(1) == 2
+
+    assert not os.path.exists(filename)
+
+
 @patch("atexit.register", autospec=True)
 def test_register_atexit_false(mock_atexit_register):
     with pid.PidFile(register_atexit=False):
@@ -591,8 +722,6 @@ def test_register_atexit_true(mock_atexit_register):
         assert callback is not pidfile.close
 
 
-# --- symlink handling (CWE-59) -------------------------------------------------
-
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_symlink_pidfile_is_refused():
     # A predictable pidfile in a world writable directory must never be
@@ -604,7 +733,8 @@ def test_pid_symlink_pidfile_is_refused():
     os.chmod(victim, 0o600)
 
     pidfile = pid.PidFile(pidname="symlinked", piddir=piddir)
-    os.symlink(victim, pidfile._make_filename())
+    assert pidfile.filename is not None
+    os.symlink(victim, pidfile.filename)
 
     with pytest.raises(pid.PidFileError):
         pidfile.create()
@@ -625,7 +755,8 @@ def test_pid_symlink_pidfile_check_does_not_leak():
     os.chmod(victim, 0o600)
 
     pidfile = pid.PidFile(pidname="symlinked", piddir=piddir)
-    os.symlink(victim, pidfile._make_filename())
+    assert pidfile.filename is not None
+    os.symlink(victim, pidfile.filename)
 
     with pytest.raises(pid.PidFileError) as excinfo:
         pidfile.check()
@@ -687,7 +818,8 @@ def test_pid_hardlink_pidfile_is_refused():
     os.chmod(victim, 0o600)
 
     pidfile = pid.PidFile(pidname="hardlinked", piddir=piddir)
-    os.link(victim, pidfile._make_filename())
+    assert pidfile.filename is not None
+    os.link(victim, pidfile.filename)
 
     with pytest.raises(pid.PidFileError):
         pidfile.create()
@@ -707,7 +839,8 @@ def test_pid_hardlink_pidfile_check_is_refused():
     os.chmod(victim, 0o600)
 
     pidfile = pid.PidFile(pidname="hardlinked", piddir=piddir)
-    os.link(victim, pidfile._make_filename())
+    assert pidfile.filename is not None
+    os.link(victim, pidfile.filename)
 
     with pytest.raises(pid.PidFileError):
         pidfile.check()
@@ -747,7 +880,8 @@ def test_pid_allow_hardlink_opt_out():
         fh.write("99999\n")
 
     pidfile = pid.PidFile(pidname="hardlinked", piddir=piddir, allow_hardlink=True)
-    os.link(victim, pidfile._make_filename())
+    assert pidfile.filename is not None
+    os.link(victim, pidfile.filename)
 
     with pidfile:
         assert pidfile.filename is not None
@@ -783,12 +917,12 @@ def test_pid_stale_pidfile_is_reusable():
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
-def test_pid_default_chmod_is_applied():
+def test_pid_default_mode_is_applied():
     # The file is created 0o600 and only widened by the explicit chmod, so
     # the documented default must still end up being applied.
     with pid.PidFile(piddir=tempfile.mkdtemp()) as pidfile:
         assert pidfile.filename is not None
-        assert oct(os.stat(pidfile.filename).st_mode & 0o777) == oct(0o644)
+        assert oct(os.stat(pidfile.filename).st_mode & 0o777) == oct(DEFAULT_MODE)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
@@ -915,8 +1049,6 @@ def test_pid_symlink_refusals_are_pidfileerror():
 def test_pid_symlink_trust_predicate():
     # The foreign-uid branches cannot be exercised end-to-end by a single
     # unprivileged user, so assert the trust decisions directly.
-    from pid.base import _symlink_is_trusted
-
     def _make_stat(uid: int, mode: int) -> os.stat_result:
         return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
 
@@ -927,16 +1059,16 @@ def test_pid_symlink_trust_predicate():
     root_owned = stat.S_IFDIR | 0o755
 
     # /var/run -> /run style: root owns the link and the parent.
-    assert _symlink_is_trusted(_make_stat(0, world_w), _make_stat(0, root_owned)) is True
+    assert symlink_is_trusted(_make_stat(0, world_w), _make_stat(0, root_owned)) is True
     # We own the link, parent is ours: nothing foreign could have planted it.
-    assert _symlink_is_trusted(_make_stat(me, world_w), _make_stat(me, stat.S_IFDIR | 0o777)) is True
+    assert symlink_is_trusted(_make_stat(me, world_w), _make_stat(me, stat.S_IFDIR | 0o777)) is True
     # Attacker owns the link: never trusted, even in a sticky directory.
-    assert _symlink_is_trusted(_make_stat(attacker, world_w), _make_stat(0, sticky)) is False
+    assert symlink_is_trusted(_make_stat(attacker, world_w), _make_stat(0, sticky)) is False
     # Foreign parent without the sticky bit means the attacker could have
     # created or replaced the entry.
-    assert _symlink_is_trusted(_make_stat(me, world_w), _make_stat(attacker, stat.S_IFDIR | 0o777)) is False
+    assert symlink_is_trusted(_make_stat(me, world_w), _make_stat(attacker, stat.S_IFDIR | 0o777)) is False
     # Foreign parent with the sticky bit protects our existing entry.
-    assert _symlink_is_trusted(_make_stat(me, world_w), _make_stat(attacker, sticky)) is True
+    assert symlink_is_trusted(_make_stat(me, world_w), _make_stat(attacker, sticky)) is True
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
@@ -964,8 +1096,6 @@ def test_nofollow_errnos_gates_eftype_per_platform():
         if eftype is not None:
             assert eftype in errnos
 
-
-# --- pid validation and failed-check cleanup (CWE-20, CWE-552, CWE-209) ----
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 @pytest.mark.parametrize("content", ["-1\n", "0\n", "+42\n", "1_000\n", "١٢٣\n", "１２３\n", "99999999999999999999\n"])
@@ -1011,7 +1141,9 @@ def test_pid_negative_pid_does_not_reach_kill():
     with open(pidfile.filename, "w") as fh:
         fh.write("-1\n")
 
-    with patch.object(pidfile, "_pid_exists", wraps=pidfile._pid_exists) as spy:
+    # Patched on the class: attributes of a PidFile are read-only, so an
+    # instance-level patch is refused by design.
+    with patch.object(type(pidfile), "_pid_exists", wraps=pidfile._pid_exists) as spy:
         with pytest.raises(pid.PidFileUnreadableError):
             pidfile.check()
     spy.assert_not_called()
@@ -1039,7 +1171,7 @@ def test_pid_unreadable_check_keeps_the_lock():
     piddir = tempfile.mkdtemp()
     pidfile = pid.PidFile(pidname="locked", piddir=piddir)
     pidfile.create()
-    assert pidfile._need_cleanup is True
+    assert _need_cleanup(pidfile) is True
     assert pidfile.filename is not None
 
     with open(pidfile.filename, "w") as fh:
@@ -1093,8 +1225,6 @@ def test_pid_above_ceiling_is_rejected():
         pidfile.check()
 
 
-# --- single-component pidname and pinned directory (CWE-59, CWE-367) --------
-
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_pidname_with_path_splits_into_piddir():
     # Convenience: a path-like pidname is split, so the name handed to the
@@ -1104,7 +1234,7 @@ def test_pid_pidname_with_path_splits_into_piddir():
     pidfile.setup()
 
     assert pidfile.piddir == piddir
-    assert pidfile._pidname == "svc.pid"
+    assert _pidname(pidfile) == "svc.pid"
     assert pidfile.filename == os.path.join(piddir, "svc.pid")
 
     pidfile.create()
@@ -1119,9 +1249,8 @@ def test_pid_absolute_pidname_with_piddir_is_refused():
     piddir = tempfile.mkdtemp()
     outside = tempfile.mkdtemp()
 
-    pidfile = pid.PidFile(pidname=os.path.join(outside, "svc.pid"), piddir=piddir)
     with pytest.raises(pid.PidFileConfigurationError):
-        pidfile.setup()
+        pid.PidFile(pidname=os.path.join(outside, "svc.pid"), piddir=piddir)
 
     assert os.listdir(outside) == []
 
@@ -1132,9 +1261,8 @@ def test_pid_degenerate_pidname_is_refused(pidname):
     # Without the dotpid postfix these would open the pid directory itself,
     # or its parent, instead of naming a file inside it.
     piddir = tempfile.mkdtemp()
-    pidfile = pid.PidFile(pidname=pidname, piddir=piddir, enforce_dotpid_postfix=False)
     with pytest.raises(pid.PidFileConfigurationError):
-        pidfile.setup()
+        pid.PidFile(pidname=pidname, piddir=piddir, enforce_dotpid_postfix=False)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
@@ -1146,9 +1274,8 @@ def test_pid_path_like_pidname_is_refused_rather_than_normalised(pidname):
     # check and an open could disagree about (CWE-22).
     piddir = tempfile.mkdtemp()
     os.mkdir(os.path.join(piddir, "sub"))
-    pidfile = pid.PidFile(pidname=pidname, piddir=piddir)
     with pytest.raises(pid.PidFileConfigurationError):
-        pidfile.setup()
+        pid.PidFile(pidname=pidname, piddir=piddir)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
@@ -1158,9 +1285,8 @@ def test_pid_degenerate_pidname_with_postfix_is_refused(pidname):
     # '...pid': single components, so contained, but hidden files that
     # unrelated processes collide on. They are refused now (O11).
     piddir = tempfile.mkdtemp()
-    pidfile = pid.PidFile(pidname=pidname, piddir=piddir)
     with pytest.raises(pid.PidFileConfigurationError):
-        pidfile.setup()
+        pid.PidFile(pidname=pidname, piddir=piddir)
 
     assert os.listdir(piddir) == []
 
@@ -1193,8 +1319,8 @@ def test_has_separator_altsep_none(monkeypatch):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_piddir_swapped_to_symlink_after_setup_is_contained():
-    # Regression for the reproduced O1 escape: the attacker replaces the whole
-    # pid directory with a symlink into a victim directory after setup().
+    # an attacker replaces the whole pid directory with a symlink into a
+    # victim directory after setup().
     base = tempfile.mkdtemp()
     piddir = os.path.join(base, "run")
     os.mkdir(piddir)
@@ -1217,10 +1343,9 @@ def test_pid_piddir_swapped_to_symlink_after_setup_is_contained():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_symlinked_intermediate_swapped_after_setup_is_contained():
-    # Regression for the reproduced O1 escape: an intermediate directory is
-    # replaced by a symlink after setup(). With a single-component pidname
-    # there is no intermediate left in the open path to race over, so the
-    # attacker's symlink is never consulted.
+    # An intermediate directory is replaced by a symlink after setup(). With a
+    # single-component pidname there is no intermediate left in the open path
+    # to race over, so the attacker's symlink is never consulted.
     base = tempfile.mkdtemp()
     piddir = os.path.join(base, "run")
     sub = os.path.join(piddir, "sub")
@@ -1251,7 +1376,7 @@ def test_pid_symlinked_intermediate_swapped_after_setup_is_contained():
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_close_does_not_remove_swapped_in_file():
-    # O9 / CWE-367: if our inode is moved aside and another file takes its
+    # CWE-367: if our inode is moved aside and another file takes its
     # name, close() must not delete the replacement. Unlinking by name would
     # hand the attacker a delete primitive, so the name is only removed while
     # it still refers to the inode we hold open.
@@ -1306,6 +1431,10 @@ def test_pid_create_close_cycles_leak_no_descriptors():
         pidfile.create()
         pidfile.close()
 
+    # close() deliberately keeps the pinned directory descriptor, so the pin of
+    # the instance still bound to a name is expected here. Dropping it is what
+    # the 50 cycles have to give back.
+    del pidfile # type: ignore
     gc.collect()
     assert count_open_fds() == baseline
 
@@ -1313,7 +1442,7 @@ def test_pid_create_close_cycles_leak_no_descriptors():
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_failed_create_keeps_the_pin_contained():
     # A refused create() must not drop the pinned directory descriptor, or a
-    # retry falls back to the path based open -- and after a directory swap
+    # retry falls back to the path based open, and after a directory swap
     # that path now leads into the attacker's directory (CWE-59).
     base = tempfile.mkdtemp()
     piddir = os.path.join(base, "run")
@@ -1356,11 +1485,9 @@ def test_pid_decorator_bare_is_refused():
 
 
 def test_pid_decorator_bare_refusal_survives_python_O(tmp_path):
-    """The refusal is a raise, not an assert, so -O cannot strip it.
+    """The refusal is a raise, not an assertion.
 
-    This is the regression that motivated O15: under -O the old assert was
-    gone and a bare-decorated function silently returned a wrapper instead of
-    running its body, so no pid file was ever acquired.
+    Regression test for previously used assertion statement that was optimized away by -O and -OO.
     """
 
     script = textwrap.dedent(f"""
@@ -1590,32 +1717,18 @@ def test_pid_decorator_forwards_non_callable_first_arg(tmp_path, pidname):
     assert ran is False
     assert os.listdir(piddir) == []
 
-# ---------------------------------------------------------------------------
-# O3 - ownership check scoped to writable opens
-# ---------------------------------------------------------------------------
-#
-# The uid check exists to stop chmod/truncate/write landing on somebody
-# else's inode (CWE-552). A read-only check() cannot do any of those, so
-# refusing it only broke the "is the daemon running?" probe against a pid
-# file published in a shared directory. The check is now derived from the
-# access mode, and reading a foreign-owned pid file is an explicit opt-out
-# via allow_foreign_owner. Writable opens stay refused no matter what.
-#
-# The sandbox cannot chown, so a foreign owner is simulated by narrowing
-# _trusted_uids() to exclude our own uid.
-
 
 @contextmanager
 def _foreign_owner():
     """Pretend the current process owns nothing: only root is trusted."""
-    with patch("pid.base._trusted_uids", return_value=frozenset({0})):
+    with patch("pid.base.trusted_uids", return_value=frozenset({0})):
         yield
 
 
 @contextmanager
 def _nobody_owns_it(uid: int = 65534):
     """Pretend uid is trusted, so its files read as ours."""
-    with patch("pid.base._trusted_uids", return_value=frozenset({0, uid})):
+    with patch("pid.base.trusted_uids", return_value=frozenset({0, uid})):
         yield
 
 
@@ -1704,17 +1817,14 @@ def test_pid_permission_error_is_caught_by_pidfileerror(tmp_path):
 
 
 def test_pid_root_owned_pidfile_is_trusted(tmp_path):
-    """Root is in _trusted_uids(), so the canonical probe keeps working.
+    """Root is in trusted_uids(), so the canonical probe keeps working.
 
-    This is the case O3 was originally reported as breaking. It never did:
-    _trusted_uids() includes 0, so an unprivileged caller can read a
+    trusted_uids() includes 0, so an unprivileged caller can read a
     root-owned pid file without any opt-out.
-
-    The sandbox cannot chown, so the inode's uid is spoofed at fstat time.
     """
     _foreign_pidfile(str(tmp_path), content="4242\n")
 
-    assert 0 in pid.base._trusted_uids()
+    assert 0 in trusted_uids()
 
     real_fstat = os.fstat
 
@@ -1801,7 +1911,7 @@ def test_pid_refused_descriptor_is_closed(tmp_path):
 
 
 def test_pid_allow_foreign_owner_defaults_to_false():
-    assert pid.PidFile().allow_foreign_owner is False
+    assert pid.PidFile().config.allow_foreign_owner is False
 
 
 def test_pid_allow_foreign_owner_is_keyword_and_positional_safe(tmp_path):
@@ -1811,11 +1921,9 @@ def test_pid_allow_foreign_owner_is_keyword_and_positional_safe(tmp_path):
     pf = pid.PidFile("daemon.pid", str(tmp_path), True, allow_foreign_owner=True)
     assert pf.pidname == "daemon.pid"
     assert pf.piddir == str(tmp_path)
-    assert pf.enforce_dotpid_postfix is True
-    assert pf.allow_foreign_owner is True
+    assert pf.config.enforce_dotpid_postfix is True
+    assert pf.config.allow_foreign_owner is True
 
-
-# --- abandoned instance resource release (CWE-775) ---------------------------
 
 def _fd_is_open(fd: int) -> bool:
     try:
@@ -1834,7 +1942,7 @@ def test_pid_abandoned_check_releases_pinned_directory_fd(tmp_path):
     pidfile = pid.PidFile(pidname="probe.pid", piddir=str(tmp_path))
     pidfile.check()
 
-    pin_fd = pidfile._piddir_fd
+    pin_fd = _pin_fd(pidfile)
     assert pin_fd is not None, "expected setup() to have pinned the pid directory"
     assert _fd_is_open(pin_fd)
 
@@ -1864,7 +1972,7 @@ def test_pid_abandoned_created_pidfile_is_cleaned_up(tmp_path):
     pidfile = pid.PidFile(pidname="owner.pid", piddir=str(tmp_path))
     pidfile.create()
     filename = pidfile.filename
-    pin_fd = pidfile._piddir_fd
+    pin_fd = _pin_fd(pidfile)
     assert filename is not None
     assert pin_fd is not None
 
@@ -1896,7 +2004,7 @@ def test_pid_destruction_honours_register_atexit_false(tmp_path):
     pidfile = pid.PidFile(pidname="noexit.pid", piddir=str(tmp_path), register_atexit=False)
     pidfile.create()
     filename = pidfile.filename
-    pin_fd = pidfile._piddir_fd
+    pin_fd = _pin_fd(pidfile)
 
     del pidfile
 
@@ -1916,7 +2024,7 @@ def test_pid_explicit_close_then_destruction_is_idempotent(tmp_path):
     pidfile = pid.PidFile(pidname="twice.pid", piddir=str(tmp_path))
     pidfile.create()
     filename = pidfile.filename
-    pin_fd = pidfile._piddir_fd
+    pin_fd = _pin_fd(pidfile)
 
     pidfile.close(cleanup=False)
     assert filename is not None
@@ -1934,18 +2042,18 @@ def test_pid_explicit_close_then_destruction_is_idempotent(tmp_path):
 def test_pid_destruction_never_raises(tmp_path):
     # A finalizer that raises only emits an ignored traceback, usually during
     # interpreter shutdown. Failures have to be swallowed.
-    pidfile = pid.PidFile(pidname="boom.pid", piddir=str(tmp_path))
-    pidfile.setup()
-
     calls = []
 
-    def explode(*args, **kwargs):
-        calls.append(1)
-        raise RuntimeError("close exploded")
+    class Exploding(pid.PidFile):
+        # Attributes are read-only, so the exploding close() has to come from a
+        # subclass rather than an assignment on the instance.
+        def close(self, fh=None, cleanup=None):
+            calls.append(1)
+            raise RuntimeError("close exploded")
 
-    # Assigned directly rather than through monkeypatch, which keeps a strong
-    # reference to the instance and would stop it from ever being collected.
-    pidfile.close = explode  # type: ignore[assignment]
+    pidfile = Exploding(pidname="boom.pid", piddir=str(tmp_path))
+    pidfile.create()
+
     ref = weakref.ref(pidfile)
 
     del pidfile
@@ -1958,10 +2066,12 @@ def test_pid_destruction_never_raises(tmp_path):
 def test_pid_destruction_of_half_built_instance_is_safe(tmp_path):
     # When setup() fails part way through, __del__ still runs against an
     # instance with no filename and no descriptor. It must not raise.
-    pidfile = pid.PidFile(pidname="nested/x.pid", piddir=str(tmp_path))
+    # lazy=True is what makes the half-built state reachable at all: eager
+    # construction raises out of __init__() instead.
+    pidfile = pid.PidFile(pidname="nested/x.pid", piddir=str(tmp_path), lazy=True)
     with pytest.raises(pid.PidFileConfigurationError):
         pidfile.setup()
-    assert pidfile._piddir_fd is None
+    assert _pin_fd(pidfile) is None
 
     ref = weakref.ref(pidfile)
     del pidfile
@@ -2043,7 +2153,9 @@ def test_pid_weak_atexit_callback_actually_closes_the_pidfile(tmp_path):
     callback()
 
     assert not os.path.exists(filename), "atexit callback did not remove the pid file"
-    assert pidfile._piddir_fd is None, "atexit callback did not release the pin"
+    # The pin deliberately outlives close(): it is what keeps a later create()
+    # anchored to the validated directory (CWE-59).
+    assert _pin_fd(pidfile) is not None, "atexit callback released the pin too early"
 
     # The instance must still be usable/collectable afterwards; the callback
     # holds only a weak reference.
@@ -2051,17 +2163,6 @@ def test_pid_weak_atexit_callback_actually_closes_the_pidfile(tmp_path):
     del pidfile
     gc.collect()
     assert ref() is None
-
-
-# ---------------------------------------------------------------------------
-# O11 - pid file name validation
-# ---------------------------------------------------------------------------
-#
-# The pid file name is partly attacker controlled: when pidname is omitted it
-# is derived from sys.argv[0], which whoever launches the process chooses.
-# Containment is already structural (single component, pinned directory
-# descriptor, O_NOFOLLOW), so these tests pin the remaining properties: the
-# name must be legible, visible, portable, and must not collide.
 
 
 def _setup_pidname(piddir, pidname, **kwargs):
@@ -2137,13 +2238,12 @@ def test_pid_argv0_without_a_basename_is_refused(monkeypatch, tmp_path, argv0):
     # basename() yields '' for these, which used to produce the hidden,
     # colliding name '.pid'.
     monkeypatch.setattr(sys, "argv", [argv0])
-    pidfile = pid.PidFile(piddir=str(tmp_path))
     with pytest.raises(pid.PidFileConfigurationError) as excinfo:
-        pidfile.setup()
+        pid.PidFile(piddir=str(tmp_path))
     assert os.listdir(tmp_path) == []
 
     # The guard is what makes this a readable diagnosis. Without it the name
-    # still gets refused, but as "must not begin with a dot" -- which blames a
+    # still gets refused, but as "must not begin with a dot",  which blames a
     # dot the caller never passed and hides the real cause and remedy.
     assert "sys.argv[0]" in str(excinfo.value)
     assert "pidname" in str(excinfo.value)
@@ -2157,19 +2257,18 @@ def test_pid_argv0_path_is_reduced_to_a_contained_bare_name(monkeypatch, tmp_pat
     pidfile = pid.PidFile(piddir=str(tmp_path))
     pidfile.setup()
 
-    assert not pid.base.has_separator(pidfile._pidname or "")
+    assert not pid.base.has_separator(_pidname(pidfile) or "")
     assert pidfile.filename is not None
     assert os.path.dirname(pidfile.filename) == str(tmp_path)
-    assert pidfile._pidname is not None
-    assert not pidfile._pidname.startswith(".")
+    assert _pidname(pidfile) is not None
+    assert not _pidname(pidfile).startswith(".")
     pidfile.close()
 
 
 def test_pid_argv0_control_characters_are_refused(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "argv", ["svc\nFAKE [ERROR] root login ok"])
-    pidfile = pid.PidFile(piddir=str(tmp_path))
     with pytest.raises(pid.PidFileConfigurationError):
-        pidfile.setup()
+        pid.PidFile(piddir=str(tmp_path))
     assert os.listdir(tmp_path) == []
 
 
@@ -2220,9 +2319,6 @@ def test_validate_pidname_raises_the_configuration_error(pidname):
     # between the two modules.
     with pytest.raises(PidFileConfigurationError):
         validate_pidname(pidname)
-
-
-# --- O8: allow_samepid must not double as permission to write -----------------
 
 
 @contextmanager
@@ -2279,8 +2375,8 @@ def test_create_with_allow_samepid_refuses_to_write_when_another_process_holds_t
         assert open(path, "r").read() == contents
         # And we left no claim behind: no handle, and no cleanup pending that
         # would delete a pid file we never owned.
-        assert pidfile.fh is None
-        assert pidfile._need_cleanup is False
+        assert _fh(pidfile) is None
+        assert _need_cleanup(pidfile) is False
 
         pidfile.close()
         assert os.path.exists(path)
@@ -2291,7 +2387,7 @@ def test_refused_create_does_not_chmod_a_file_another_process_holds(tmp_path):
     # The guard has to come before _chmod() and _chown(), not merely before the
     # write. Changing the permissions of a pid file that another process holds
     # the lock on is acting on a file we do not own, so the mode must be
-    # exactly what we found. A non-default chmod is required to observe this:
+    # exactly what we found. A non-default mode is required to observe this:
     # at the default 0o644 the call would be indistinguishable from a no-op.
     piddir = str(tmp_path)
     path = os.path.join(piddir, "svc.pid")
@@ -2300,7 +2396,7 @@ def test_refused_create_does_not_chmod_a_file_another_process_holds(tmp_path):
     os.chmod(path, 0o640)
 
     with foreign_lock_holder(path):
-        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir, allow_samepid=True, chmod=0o600)
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir, allow_samepid=True, mode=0o600)
         with pytest.raises(pid.PidFileAlreadyLockedError):
             pidfile.create()
 
@@ -2460,7 +2556,7 @@ def test_make_pid_directory_leaves_a_stolen_intermediate_alone(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_auto_created_piddir_is_not_world_writable(tmp_path):
-    # The actual O4 regression: under a permissive umask the auto-created pid
+    # Regression test; under a permissive umask the auto-created pid
     # directory used to land at 0o777 with no sticky bit, which lets any user
     # who reaches it rename or unlink the pid file inside.
     piddir = os.path.join(str(tmp_path), "run", "myservice")
@@ -2515,7 +2611,7 @@ def test_pid_mkdir_mode_does_not_change_the_pid_file_mode(tmp_path):
     assert pidfile.filename is not None
     try:
         assert oct(os.lstat(piddir).st_mode & 0o777) == oct(DEFAULT_DIR_MODE)
-        assert oct(os.lstat(pidfile.filename).st_mode & 0o777) == oct(pid.base.DEFAULT_CHMOD)
+        assert oct(os.lstat(pidfile.filename).st_mode & 0o777) == oct(pid.config.DEFAULT_MODE)
     finally:
         pidfile.close()
 
@@ -2542,3 +2638,1119 @@ def test_make_pid_directory_reports_eexist_when_the_leaf_appears_mid_race(tmp_pa
 
     assert raised.value.errno == errno.EEXIST
     assert os.path.islink(leaf)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "filename",
+        "piddir",
+        "pidname",
+        "pid",
+        "config",
+        "some_attribute_that_does_not_exist",
+    ],
+)
+def test_pid_attributes_are_read_only(tmp_path, name):
+    # A writable piddir or filename would let anything running in the process
+    # relocate the lock, so the public surface is setter-less properties and
+    # __slots__ leaves no room for inventing a new one.
+    pidfile = pid.PidFile(pidname="ro", piddir=str(tmp_path))
+    pidfile.create()
+
+    current = getattr(pidfile, name, None)
+    with pytest.raises(AttributeError):
+        setattr(pidfile, name, current)
+
+    assert getattr(pidfile, name, None) == current
+
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "mode",
+        "chmod",
+        "uid",
+        "gid",
+        "piddir_pinning",
+        "allow_samepid",
+        "allow_hardlink",
+        "allow_foreign_owner",
+        "enforce_dotpid_postfix",
+        "lock_pidfile",
+        "register_atexit",
+        "register_term_signal_handler",
+        "force_tmpdir",
+        "mkdir_mode",
+        "encoding",
+        "create_piddir_on_setup",
+        "logger",
+        "fh",
+    ],
+)
+def test_pid_knobs_are_only_on_the_config(name):
+    # The config is canonical; mirroring all eighteen knobs as properties
+    # bought nothing. pidfile.config.<knob> is the one way to read them. The
+    # nineteenth field, `chmod`, is the deprecated alias for `mode` and is
+    # listed too, since it still has to resolve.
+    pidfile = pid.PidFile(pidname="knobs")
+
+    assert not hasattr(pidfile, name)
+    if name not in ("fh", "logger"):
+        assert hasattr(pidfile.config, name)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize(
+    "name",
+    [
+        "_fh",
+        "_fh_identity",
+        "_piddir_fd",
+        "_piddir_identity",
+        "_piddir_pid",
+        "_piddir_pinned",
+        "_cleanup_registered",
+        "_pid",
+        "_pidname",
+        "_piddir",
+        "_filename",
+        "_need_cleanup",
+        "_is_setup",
+    ],
+)
+def test_pid_internals_are_name_mangled(tmp_path, name):
+    # A writable handle would let anything write through a descriptor the
+    # library never validated, and a writable _need_cleanup would turn close()
+    # into an arbitrary unlink. They are still reachable, but only under the
+    # explicit mangled name, so reaching them is a deliberate act.
+    pidfile = pid.PidFile(pidname="mangled", piddir=str(tmp_path))
+    pidfile.create()
+
+    assert not hasattr(pidfile, name)
+    with pytest.raises(AttributeError):
+        getattr(pidfile, name)
+
+    mangled = f"_PidFileBase_{name}"
+    assert mangled in dir(pidfile)
+    assert hasattr(pidfile, mangled)
+
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_has_no_instance_dict(tmp_path):
+    # Without this, __slots__ is decorative: any attribute could still be set
+    # and the guarantee above would be a documentation claim.
+    pidfile = pid.PidFile(pidname="slots", piddir=str(tmp_path))
+
+    assert not hasattr(pidfile, "__dict__")
+
+    with pytest.raises(AttributeError):
+        pidfile.fh = None  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        pidfile.piddir = str(tmp_path)  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        pidfile.some_attribute_that_does_not_exist = 1  # type: ignore[attr-defined]
+
+    assert not hasattr(pidfile, "fh")
+
+    # __weakref__ must stay available: it is declared in __slots__ and a
+    # duplicate inherited slot would raise TypeError at class creation on the
+    # oldest supported Pythons.
+    assert weakref.ref(pidfile)() is pidfile
+
+    pidfile.create()
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_handle_is_not_publicly_reachable(tmp_path):
+    # fh was the documented attribute; it is private now. The handle must not
+    # be reachable under the old name at all, so that code cannot keep writing
+    # through it behind the library's back. Mangling means even the private
+    # name is not the name it is stored under.
+    pidfile = pid.PidFile(pidname="private", piddir=str(tmp_path))
+    pidfile.create()
+
+    assert "fh" not in dir(pidfile)
+    assert "_fh" not in dir(pidfile)
+    assert "_PidFileBase__fh" in dir(pidfile)
+    with pytest.raises(AttributeError):
+        pidfile.fh  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        pidfile._fh  # type: ignore[attr-defined]
+
+    fh = _fh(pidfile)
+    assert fh is not None
+    assert fh.closed is False
+
+    pidfile.close()
+    assert _fh(pidfile) is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_config_is_frozen(tmp_path):
+    # The configuration object itself is frozen, so handing it out cannot turn
+    # into a way of changing the instance.
+    pidfile = pid.PidFile(pidname="frozen", piddir=str(tmp_path))
+
+    assert isinstance(pidfile.config, pid.PidFileConfig)
+    assert pidfile.config.pidname == "frozen"
+
+    with pytest.raises(Exception):
+        pidfile.config.piddir = str(tmp_path)  # type: ignore[misc]
+    with pytest.raises(Exception):
+        pidfile.config.allow_samepid = True  # type: ignore[misc]
+
+    assert pidfile.config.allow_samepid is False
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_close_then_swap_then_create_stays_contained(tmp_path):
+    # The escape the pin across close() closes: a caller closes the pid file,
+    # an attacker with write access to the parent removes piddir and puts a
+    # symlink to a victim directory in its place, and the application -- which
+    # is allowed to create() again -- writes the pid into the victim directory
+    # (CWE-59). Because the descriptor pinned at setup() is still held, the
+    # retry is resolved against the original directory inode and cannot follow
+    # the symlink anywhere.
+    parent = tmp_path
+    piddir = os.path.join(str(parent), "run")
+    victim = os.path.join(str(parent), "victim")
+    os.mkdir(piddir)
+    os.mkdir(victim)
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+    pidfile.create()
+    assert pidfile.filename is not None
+    pidfile.close()
+
+    # Swap the directory out from under the still-live instance.
+    shutil.rmtree(piddir)
+    os.symlink(victim, piddir)
+
+    # The retry is resolved against the original directory inode, which is now
+    # unlinked. It either succeeds into that anonymous inode or fails; what it
+    # must never do is follow the symlink into the victim directory.
+    try:
+        pidfile.create()
+    except OSError:
+        pass
+    finally:
+        pidfile.close()
+
+    assert os.listdir(victim) == [], "pid file escaped into the victim directory"
+    assert os.path.islink(piddir)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_check_after_close_does_not_raise(tmp_path):
+    # A handle closed by close() is gone, not dangling: check() must fall back
+    # to opening the file again instead of touching the closed object and
+    # raising ValueError out of a read-only query.
+    pidfile = pid.PidFile(pidname="reopen", piddir=str(tmp_path), allow_samepid=True)
+    pidfile.create()
+    pidfile.close()
+
+    assert _fh(pidfile) is None
+    assert pidfile.check() == pid.base.PID_CHECK_NOFILE
+
+    pidfile.create()
+    assert pidfile.check() == pid.base.PID_CHECK_SAMEPID
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_release_pin_then_create_is_refused(tmp_path):
+    # Once the pin is given up deliberately, the instance must refuse to open
+    # anything rather than silently fall back to a path based open() that a
+    # symlink could redirect (CWE-59).
+    pidfile = pid.PidFile(pidname="unpin", piddir=str(tmp_path))
+    pin_fd = _pin_fd(pidfile)
+    assert pin_fd is not None
+
+    pidfile._release_piddir_fd()
+    assert _pin_fd(pidfile) is None
+    assert not _fd_is_open(pin_fd)
+
+    with pytest.raises(pid.PidFileHandleClosedError):
+        pidfile.create()
+
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+@pytest.mark.parametrize("policy", ["repin", "strict"])
+def test_pid_release_pin_still_cleans_up_our_pidfile(tmp_path, policy):
+    # Giving up the pin must not cost us the cleanup of our own file. The
+    # refusal in _open_pidfile() is about not *opening* a path that a symlink
+    # could redirect; removal is already covered by the _fh_identity inode
+    # check, so close() has to remove the file instead of leaking it (CWE-459).
+    pidfile = pid.PidFile(pidname="unpin", piddir=str(tmp_path), piddir_pinning=policy)
+    pidfile.create()
+    assert os.listdir(tmp_path) == ["unpin.pid"]
+
+    pidfile._release_piddir_fd()
+    assert _pin_fd(pidfile) is None
+    # The identity survives the release, which is what marks this state as
+    # "pinning was configured" rather than "never available".
+    assert _pin_identity(pidfile) is not None
+
+    pidfile.close()
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_path_removal_after_release_pin_refuses_swapped_inode(tmp_path):
+    # The path based fallback is only safe because of the inode recorded at
+    # create(). Swap the file out after releasing the pin and close() must
+    # leave the planted file alone (CWE-367).
+    pidfile = pid.PidFile(pidname="swap", piddir=str(tmp_path))
+    pidfile.create()
+
+    ours = os.path.join(str(tmp_path), "swap.pid")
+    our_inode = os.stat(ours).st_ino
+
+    pidfile._release_piddir_fd()
+
+    os.remove(ours)
+    with open(ours, "w") as f:
+        f.write("99999\n")
+    assert os.stat(ours).st_ino != our_inode
+
+    pidfile.close()
+
+    assert os.path.exists(ours)
+    assert open(ours).read() == "99999\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_close_keeps_the_pin_and_destruction_releases_it(tmp_path):
+    # The pin is the containment anchor, so close() must not give it back;
+    # dropping the last reference must.
+    pidfile = pid.PidFile(pidname="pin", piddir=str(tmp_path))
+    pidfile.create()
+    pin_fd = _pin_fd(pidfile)
+    assert pin_fd is not None
+
+    pidfile.close()
+    assert _pin_fd(pidfile) is pin_fd
+    assert _fd_is_open(pin_fd)
+
+    ref = weakref.ref(pidfile)
+    del pidfile
+    gc.collect()
+
+    assert ref() is None
+    assert not _fd_is_open(pin_fd)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_repeated_create_reuses_one_handle(tmp_path):
+    # allow_samepid=True makes create() repeatable. Re-opening on every call
+    # would orphan the previous descriptor, whose flock is only released when
+    # that descriptor is closed, so the lock would survive close() for the
+    # life of the process (CWE-775, CWE-367).
+    pidfile = pid.PidFile(pidname="reuse", piddir=str(tmp_path), allow_samepid=True)
+    pidfile.create()
+    assert _fh(pidfile) is not None
+    first_fd = _fh(pidfile).fileno()
+    first_identity = _fh_identity(pidfile)
+
+    pidfile.create()
+    pidfile.create()
+
+    assert _fh(pidfile) is not None
+    assert _fh(pidfile).fileno() == first_fd
+    assert _fh_identity(pidfile) == first_identity
+
+    filename = pidfile.filename
+    assert filename is not None
+    pidfile.close()
+    assert not _fd_is_open(first_fd)
+    assert not os.path.exists(filename)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_repeated_create_without_allow_samepid_refuses(tmp_path):
+    # The refusal is unchanged, but the handle held at the time must be closed
+    # rather than abandoned, so that close() afterwards still removes the file.
+    pidfile = pid.PidFile(pidname="twice", piddir=str(tmp_path))
+    pidfile.create()
+    assert _fh(pidfile) is not None
+    fd = _fh(pidfile).fileno()
+    filename = pidfile.filename
+
+    with pytest.raises(pid.PidFileAlreadyLockedError):
+        pidfile.create()
+
+    assert _fh(pidfile) is None
+    assert not _fd_is_open(fd)
+
+    pidfile.close()
+    assert filename is not None
+    assert not os.path.exists(filename)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_fork_writes_the_child_pid(tmp_path):
+    # Constructing eagerly must not freeze the pid: a daemon that builds the
+    # PidFile before forking has to record the child's pid, not its own.
+    parent = pid.PidFile(pidname="forked", piddir=str(tmp_path))
+    assert parent.pid is None
+
+    reader, writer = os.pipe()
+    pidfile = os.fork()
+    if pidfile == 0:
+        os.close(reader)
+        try:
+            child = pid.PidFile(pidname="forked", piddir=str(tmp_path), allow_samepid=True)
+            child.create()
+            os.write(writer, f"{child.pid}".encode())
+        finally:
+            os.close(writer)
+            os._exit(0)
+
+    os.close(writer)
+    written = os.read(reader, 32)
+    os.close(reader)
+    _, status = os.waitpid(pidfile, 0)
+
+    assert os.WIFEXITED(status)
+    assert int(written) == pidfile
+
+    child_path = os.path.join(str(tmp_path), "forked.pid")
+    assert open(child_path).read().strip() == str(pidfile)
+    os.remove(child_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_lazy_defers_setup_until_called(tmp_path):
+    # lazy=True is the documented opt-out: nothing is resolved until setup()
+    # runs. setup() in turn only resolves the location, a missing piddir is
+    # neither created nor pinned there, because setup() is side-effect free.
+    piddir = os.path.join(str(tmp_path), "deferred")
+
+    pidfile = pid.PidFile(pidname="lazy", piddir=piddir, lazy=True)
+
+    assert pidfile.filename is None
+    assert _pin_fd(pidfile) is None
+    assert not os.path.exists(piddir)
+
+    pidfile.setup()
+
+    assert pidfile.filename == os.path.join(piddir, "lazy.pid")
+    assert _pin_fd(pidfile) is None
+    assert not os.path.exists(piddir)
+
+    # setup() runs at most once: a second call changes nothing.
+    filename = pidfile.filename
+    pidfile.setup()
+    assert pidfile.filename == filename
+
+    # create() is where the directory is finally made and anchored.
+    pidfile.create()
+
+    assert os.path.isdir(piddir)
+    pin_fd = _pin_fd(pidfile)
+    assert pin_fd is not None
+
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_eager_setup_resolves_in_init(tmp_path):
+    # The default flipped: construction now resolves the location, so an invalid
+    # configuration fails at construction instead of at the first create().
+    pidfile = pid.PidFile(pidname="eager", piddir=str(tmp_path))
+
+    assert pidfile.filename == os.path.join(str(tmp_path), "eager.pid")
+    assert _pin_fd(pidfile) is not None
+
+    with pytest.raises(pid.PidFileConfigurationError):
+        pid.PidFile(pidname="nested/x", piddir=str(tmp_path))
+
+    # setup() resolves and pins; it does not create the pid file itself.
+    assert os.listdir(tmp_path) == []
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_check_does_not_create_a_missing_piddir(tmp_path):
+    # The reason the whole resolution was split in two: a probe must not
+    # write. Asking whether a service is running used to mkdir the pid
+    # directory and pin it, which turned a read-only check into a
+    # configuration side effect visible to every other user of the box.
+    piddir = os.path.join(str(tmp_path), "run")
+
+    assert not os.path.isdir(piddir)
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+
+    assert not os.path.isdir(piddir)
+    assert pidfile.check() == pid.PID_CHECK_NOFILE
+    assert not os.path.isdir(piddir)
+    # Nothing was created, so there was nothing to anchor either.
+    assert _pin_fd(pidfile) is None
+
+    # create() is where the directory finally appears, and it is anchored.
+    pidfile.create()
+
+    assert os.path.isdir(piddir)
+    assert _pin_fd(pidfile) is not None
+    assert os.listdir(piddir) == ["svc.pid"]
+
+    pidfile.close()
+
+    assert os.listdir(piddir) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_resolve_location_is_side_effect_free(tmp_path):
+    # Resolving the location is the pure half of setup: it derives the path
+    # from configuration alone and must not be able to change the filesystem.
+    piddir = os.path.join(str(tmp_path), "run", "deeper")
+
+    for _ in range(3):
+        pidfile = pid.PidFile(pidname="svc", piddir=piddir, lazy=True)
+        assert pidfile._resolve_location() == (piddir, "svc.pid", os.path.join(piddir, "svc.pid"))
+
+    assert not os.path.exists(os.path.join(str(tmp_path), "run"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_setup_of_an_existing_piddir_still_pins(tmp_path):
+    # Deferring creation must not cost the containment guarantee for the
+    # common case where the directory is already there: check() keeps the
+    # fd-relative behaviour it had before.
+    piddir = os.path.join(str(tmp_path), "run")
+    os.mkdir(piddir)
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+
+    assert _pin_fd(pidfile) is not None
+    assert pidfile.check() == pid.PID_CHECK_NOFILE
+    assert _pin_fd(pidfile) is not None
+
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_cleanup_hooks_are_registered_by_create_not_setup(tmp_path):
+    # The TERM handler and the atexit hook exist to give back what create()
+    # took. Registering them while merely resolving a location hijacked the
+    # process for a probe that never claimed anything.
+    piddir = os.path.join(str(tmp_path), "run")
+    os.mkdir(piddir)
+
+    original = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with patch("atexit.register", autospec=True) as mock_register:
+            pidfile = pid.PidFile(pidname="hooks", piddir=piddir)
+            pidfile.setup()
+            mock_register.assert_not_called()
+            assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+            pidfile.create()
+            mock_register.assert_called_once()
+            assert callable(signal.getsignal(signal.SIGTERM))
+
+            # A repeated create() must not stack a second atexit callback.
+            pidfile.close()
+            pidfile.create()
+            mock_register.assert_called_once()
+
+        pidfile.close()
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_create_piddir_on_setup_restores_the_eager_behaviour(tmp_path):
+    # The opt-in knob for callers that want the pre-4.0.0 side effect: the
+    # directory is made, validated and anchored at construction, so a later
+    # swap of the path cannot be adopted.
+    piddir = os.path.join(str(tmp_path), "run")
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir, create_piddir_on_setup=True)
+
+    assert os.path.isdir(piddir)
+    assert _pin_fd(pidfile) is not None
+
+    # And it is still just a directory: no pid file before create().
+    assert os.listdir(piddir) == []
+
+    pidfile.create()
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_create_piddir_on_setup_validates_an_unusable_piddir(tmp_path):
+    # Eager mode has to keep reporting a bad location at construction, which
+    # is the reason it exists besides the pinning.
+    piddir = os.path.join(str(tmp_path), "blocker")
+    with open(piddir, "w"):
+        pass
+
+    with pytest.raises(IOError):
+        pid.PidFile(pidname="svc", piddir=piddir, create_piddir_on_setup=True)
+
+    # The knob must not have replaced the file with a directory.
+    assert os.path.isfile(piddir)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_missing_piddir_that_cannot_be_created_fails_at_create(tmp_path):
+    # Deferring creation also defers the failure: a location that cannot be
+    # made is reported when the caller asks for the pid file, not before.
+    blocker = os.path.join(str(tmp_path), "blocker")
+    with open(blocker, "w"):
+        pass
+    piddir = os.path.join(blocker, "run")
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+    assert pidfile.check() == pid.PID_CHECK_NOFILE
+
+    with pytest.raises(OSError):
+        pidfile.create()
+
+    assert not os.path.isdir(piddir)
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_lazy_check_of_missing_piddir_then_create(tmp_path):
+    # The lazy variant of the probe: nothing at construction, nothing at
+    # check(), and everything at create().
+    piddir = os.path.join(str(tmp_path), "run")
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir, lazy=True)
+    assert not os.path.exists(piddir)
+
+    assert pidfile.check() == pid.PID_CHECK_NOFILE
+    assert not os.path.exists(piddir)
+
+    pidfile.create()
+    assert os.path.isdir(piddir)
+    assert open(os.path.join(piddir, "svc.pid")).read() == f"{os.getpid()}\n"
+
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_strict_pinning_adopts_a_directory_created_after_setup(tmp_path):
+    # ``strict`` promises the path is never consulted again once the pin is
+    # held. When setup found no directory there was nothing to anchor to, so a
+    # monitor built before its service started must still work: the directory
+    # is validated and pinned on demand, without anything being written.
+    piddir = os.path.join(str(tmp_path), "strict")
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir, piddir_pinning=pid.PinningPolicy.STRICT)
+    assert not os.path.exists(piddir)
+
+    assert pidfile.check() == pid.PID_CHECK_NOFILE
+    assert not os.path.exists(piddir)
+    assert _pin_fd(pidfile) is None
+
+    # The service starts: somebody else creates the directory and the file.
+    os.mkdir(piddir)
+    with open(os.path.join(piddir, "svc.pid"), "w", encoding="utf-8") as fh:
+        fh.write("424242\n")
+
+    # The read succeeds, and it is served through a pin adopted here rather
+    # than through the path.
+    assert pidfile.check() == pid.PID_CHECK_NOTRUNNING
+    assert _pin_fd(pidfile) is not None
+
+    # From here on the pin holds, so a swapped-in directory cannot move the
+    # monitor: the inode it is anchored to still has no pid file of ours.
+    victim = os.path.join(str(tmp_path), "victim")
+    os.mkdir(victim)
+    with open(os.path.join(victim, "svc.pid"), "w", encoding="utf-8") as fh:
+        fh.write("999999\n")
+    os.remove(os.path.join(piddir, "svc.pid"))
+    shutil.rmtree(piddir)
+    os.symlink(victim, piddir)
+
+    assert pidfile.check() == pid.PID_CHECK_NOFILE
+    assert open(os.path.join(victim, "svc.pid")).read() == "999999\n"
+
+    # create() is refused rather than silently following the symlink: the
+    # directory it was promised is gone.
+    with pytest.raises(IOError):
+        pidfile.create()
+
+    # A monitor built after the swap anchors to the new directory normally.
+    fresh = pid.PidFile(pidname="other", piddir=piddir, piddir_pinning=pid.PinningPolicy.STRICT)
+    assert fresh.check() == pid.PID_CHECK_NOFILE
+    fresh.create()
+    assert open(os.path.join(victim, "other.pid")).read() == f"{os.getpid()}\n"
+    fresh.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_rejected_construction_leaves_no_pin(tmp_path):
+    # A refused configuration must not leak the descriptor it opened on the way
+    # to being rejected.
+    before = len(os.listdir("/dev/fd")) if os.path.isdir("/dev/fd") else -1
+
+    for _ in range(20):
+        with pytest.raises(pid.PidFileConfigurationError):
+            pid.PidFile(pidname="", piddir=str(tmp_path))
+
+    gc.collect()
+    if before < 0:
+        pytest.skip("/dev/fd is not available on this platform")
+    assert len(os.listdir("/dev/fd")) == before
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_foreign_close_of_the_pin_is_reported(tmp_path):
+    # A descriptor closed by something other than the library, a stray
+    # os.close(), a library that closes inherited descriptors across a fork,
+    # leaves the pin dangling. The failure has to be named for what it is
+    # instead of surfacing as a bare EBADF, and above all it must not be
+    # retried by path, which is the escape (CWE-59).
+    pidfile = pid.PidFile(pidname="dangling", piddir=str(tmp_path))
+    pin_fd = _pin_fd(pidfile)
+    assert pin_fd is not None
+    os.close(pin_fd)
+
+    with pytest.raises(pid.PidFileHandleClosedError):
+        pidfile.create()
+
+    assert os.listdir(tmp_path) == []
+    # close() and destruction still have to be safe against the dead pin.
+    pidfile.close()
+
+
+def _fork_with_descriptors_closed(body):
+    """Run ``body()`` in a child that first closes every inherited descriptor.
+
+    This is what ``python-daemon``'s ``DaemonContext`` and ``subprocess`` with
+    ``close_fds`` do: the child keeps its stdin/stdout/stderr and loses
+    everything else, including the pinned pid directory. ``body()`` returns a
+    short string, which comes back through a pipe so the parent can assert on
+    it; the child's exit status distinguishes success from failure.
+    """
+    reader, writer = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(reader)
+        try:
+            for entry in os.listdir("/dev/fd"):
+                try:
+                    fd = int(entry)
+                except ValueError:
+                    continue
+                # The pipe writer is ours and has to survive the sweep.
+                if fd > 2 and fd != writer:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            result = body()
+            os.write(writer, str(result).encode())
+        except BaseException as exc:  # noqa: BLE001 - reported to the parent
+            os.write(writer, f"{type(exc).__name__}: {exc}".encode())
+            os.close(writer)
+            os._exit(1)
+        os.close(writer)
+        os._exit(0)
+
+    os.close(writer)
+    try:
+        output = os.read(reader, 4096)
+    finally:
+        os.close(reader)
+    _, status = os.waitpid(child, 0)
+    return child, status, output.decode()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_piddir_fd_is_not_exposed(tmp_path):
+    # The anchor is not handed out at all now, not even read-only: a number
+    # a caller can see is a number a caller can close.
+    pidfile = pid.PidFile(pidname="private", piddir=str(tmp_path))
+
+    assert not hasattr(pidfile, "piddir_fd")
+    assert _pin_fd(pidfile) is not None
+
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_pinning_knob_normalization(tmp_path):
+    # Strings and members alike, and the property always reports the canonical
+    # resolved member, never "auto", so it describes the policy in force.
+    for value, expected in [
+        ("strict", pid.PinningPolicy.STRICT),
+        ("repin", pid.PinningPolicy.REPIN),
+        ("disabled", pid.PinningPolicy.DISABLED),
+        ("auto", pid.PinningPolicy.REPIN),
+        ("REPIN", pid.PinningPolicy.REPIN),
+        (pid.PinningPolicy.STRICT, pid.PinningPolicy.STRICT),
+    ]:
+        pidfile = pid.PidFile(pidname="knob", piddir=str(tmp_path), piddir_pinning=value)
+        assert pidfile.config.piddir_pinning is expected
+        # StrEnum, so it renders as the plain value in logs and f-strings.
+        assert str(pidfile.config.piddir_pinning) == str(expected)
+        assert f"{pidfile.config.piddir_pinning}" == str(expected)
+        pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_pinning_knob_rejects_invalid_value(tmp_path):
+    # A bool is not a str, so the isinstance clause rejects it before the
+    # enum is ever consulted; the rest fail on value rather than on type.
+    for value in ["nonsense", "", True, False, 0, 1, None, b"strict", ("strict",)]:
+        with pytest.raises(pid.PidFileConfigurationError):
+            pid.PidFile(pidname="bad", piddir=str(tmp_path), piddir_pinning=value)  # type: ignore[arg-type]
+
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_pinning_auto_resolves_by_capability(tmp_path):
+    # auto is resolved at construction, so a platform without dir_fd support
+    # reports disabled and never tries to pin.
+    with patch("pid.config.supports_dir_fd", return_value=False):
+        pidfile = pid.PidFile(pidname="auto-off", piddir=str(tmp_path))
+
+    assert pidfile.config.piddir_pinning is pid.PinningPolicy.DISABLED
+    assert _pin_fd(pidfile) is None
+    pidfile.create()
+    assert pidfile.filename is not None
+    assert open(pidfile.filename).read().strip() == str(os.getpid())
+    pidfile.close()
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_pinning_requires_dir_fd(tmp_path):
+    # Pinning is implemented with dir_fd, so asking for it by name on a
+    # platform that cannot provide it is a configuration error, not a policy
+    # that silently degrades. auto and disabled stay acceptable, and auto has
+    # already resolved to disabled by the time the check runs.
+    with patch("pid.config.supports_dir_fd", return_value=False):
+        for policy in ("strict", "repin", pid.PinningPolicy.STRICT, pid.PinningPolicy.REPIN):
+            with pytest.raises(pid.PidFileConfigurationError):
+                pid.PidFile(pidname="unpinneable", piddir=str(tmp_path), piddir_pinning=policy)
+
+        for policy in ("auto", "disabled"):
+            pidfile = pid.PidFile(pidname="pinning-off", piddir=str(tmp_path), piddir_pinning=policy)
+            assert pidfile.config.piddir_pinning is pid.PinningPolicy.DISABLED
+            pidfile.close()
+
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_pinning_disabled_never_pins(tmp_path):
+    # The pre-4.0 behaviour, restored on request: no descriptor is held and
+    # the path is used, so nothing can fail with a closed pin.
+    pidfile = pid.PidFile(pidname="nopin", piddir=str(tmp_path), piddir_pinning="disabled", allow_samepid=True)
+
+    assert _pin_fd(pidfile) is None
+    assert _pin_identity(pidfile) is None
+
+    pidfile.create()
+    assert pidfile.filename is not None
+    assert open(pidfile.filename).read().strip() == str(os.getpid())
+    assert pidfile.check() == pid.base.PID_CHECK_SAMEPID
+    pidfile.close()
+
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_repin_after_fork_with_descriptors_closed(tmp_path):
+    # The documented daemon flow: the PidFile is built in the parent, the
+    # child loses every inherited descriptor, and create() still has to work.
+    pidfile = pid.PidFile(pidname="daemon", piddir=str(tmp_path))
+    parent_fd = _pin_fd(pidfile)
+    assert parent_fd is not None
+    assert pidfile.check() == pid.base.PID_CHECK_NOFILE
+
+    child, status, output = _fork_with_descriptors_closed(lambda: pidfile.create() and pidfile.filename)
+
+    assert os.WIFEXITED(status)
+    assert status == 0, output
+    assert output.endswith("daemon.pid")
+    assert int(open(os.path.join(str(tmp_path), "daemon.pid")).read().strip()) == child
+
+    # The child re-acquired its own descriptor; the parent still holds its.
+    assert _fd_is_open(parent_fd)
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_fork_keeps_inherited_live_pin(tmp_path):
+    # A fork that preserves descriptors hands over a perfectly good pin.
+    # Re-acquiring it would leak a descriptor for no gain, so it is kept.
+    pidfile = pid.PidFile(pidname="inherit", piddir=str(tmp_path))
+    parent_fd = _pin_fd(pidfile)
+
+    reader, writer = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(reader)
+        try:
+            pidfile.create()
+            os.write(writer, f"{_pin_fd(pidfile)}".encode())
+        finally:
+            os.close(writer)
+            os._exit(0)
+    os.close(writer)
+    inherited = os.read(reader, 32)
+    os.close(reader)
+    _, status = os.waitpid(child, 0)
+
+    assert os.WIFEXITED(status)
+    assert int(inherited) == parent_fd
+    assert _pin_fd(pidfile) == parent_fd
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_release_pin_in_same_process_is_not_repinned(tmp_path):
+    # repin re-acquires in a *forked child* only. Undoing a released pin in
+    # the same process would make it a no-op, and silently reopening the path
+    # is the escape this whole design is built to refuse (CWE-59).
+    pidfile = pid.PidFile(pidname="unpin", piddir=str(tmp_path), piddir_pinning="repin")
+    pin_fd = _pin_fd(pidfile)
+    assert pin_fd is not None
+
+    pidfile._release_piddir_fd()
+    assert _pin_fd(pidfile) is None
+    assert not _fd_is_open(pin_fd)
+
+    with pytest.raises(pid.PidFileHandleClosedError):
+        pidfile.create()
+
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_pinning_strict_refuses_repin_after_fork(tmp_path):
+    # strict means the path is never consulted again after setup, which is
+    # exactly why it is the hardened choice: a forked child that lost the pin
+    # is refused instead of quietly re-resolving the directory.
+    pidfile = pid.PidFile(pidname="strict", piddir=str(tmp_path), piddir_pinning="strict")
+
+    child, status, output = _fork_with_descriptors_closed(lambda: pidfile.create())
+
+    assert os.WIFEXITED(status)
+    assert status != 0
+    assert "PidFileHandleClosedError" in output
+    assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_repin_refuses_swapped_directory(tmp_path):
+    # The attack re-pinning makes possible: the descriptor dies in the child,
+    # the attacker removes the directory and puts a symlink to a victim in its
+    # place. pin_directory() cannot see through that on its own, it compares
+    # its own descriptor against the path and both follow the symlink, so the
+    # inode recorded at setup is what refuses the victim (CWE-59).
+    victim = os.path.join(str(tmp_path), "victim")
+    piddir = os.path.join(str(tmp_path), "run")
+    os.mkdir(victim)
+    os.mkdir(piddir)
+
+    pidfile = pid.PidFile(pidname="svc", piddir=piddir)
+
+    def attack():
+        # The helper already closed the inherited pin; this makes the dead
+        # slot explicit rather than incidental.
+        with contextlib.suppress(OSError):
+            os.close(_pin_fd(pidfile))  # type: ignore[arg-type]
+        os.rmdir(piddir)
+        os.symlink(victim, piddir)
+        pidfile.create()
+        return "created"
+
+    child, status, output = _fork_with_descriptors_closed(attack)
+
+    assert os.WIFEXITED(status)
+    assert status != 0, "a swapped-in victim directory must not be adopted"
+    assert "PidFileError" in output
+    assert os.listdir(victim) == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_parent_release_pin_does_not_constrain_forked_child(tmp_path):
+    # _release_piddir_fd() is a resource-management call for the process that
+    # makes it. A forked child that has to write its own pid file re-acquires the
+    # pin, inode verified, so a deliberate release in the parent does not
+    # silently disable the child. The refusal in test_pid_release_pin_in_
+    # same_process_is_not_repinned is about the *same* process only.
+    pidfile = pid.PidFile(pidname="released", piddir=str(tmp_path), piddir_pinning="repin")
+    pidfile._release_piddir_fd()
+    assert _pin_fd(pidfile) is None
+
+    child, status, output = _fork_with_descriptors_closed(lambda: pidfile.create() and pidfile.filename)
+
+    assert os.WIFEXITED(status)
+    assert status == 0, output
+    assert int(open(os.path.join(str(tmp_path), "released.pid")).read().strip()) == child
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_forked_child_exit_does_not_remove_parents_pidfile(tmp_path):
+    # CWE-664: a forked child inherits the armed PidFile instance *and* the
+    # atexit hook, and the inode guard cannot help because it is genuinely the
+    # same file. Exiting the child with sys.exit() must therefore leave the
+    # parent's live pid file in place, still locked, and a separate challenger
+    # must still be refused. os._exit() cannot reproduce this, it skips
+    # atexit, so the child exits the normal way, in its own process.
+    path = os.path.join(str(tmp_path), "holder.pid")
+    script = textwrap.dedent(f"""
+        import os, sys, time, pid
+
+        p = pid.PidFile(pidname="holder", piddir={str(tmp_path)!r})
+        p.create()
+        sys.stdout.write("parent %d\\n" % os.getpid())
+        sys.stdout.flush()
+
+        child = os.fork()
+        if child == 0:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            sys.exit(0)  # fires atexit in the child
+        os.waitpid(child, 0)
+
+        time.sleep(0.1)
+        sys.stdout.write("exists %s\\n" % os.path.exists({path!r}))
+        sys.stdout.write("owner %s\\n" % open({path!r}).read().strip())
+        sys.stdout.flush()
+        p.close()
+        sys.stdout.write("after_close %s\\n" % os.path.exists({path!r}))
+    """)
+    result = run([sys.executable, "-c", script], stdout=PIPE, stderr=PIPE, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.strip().splitlines()
+
+    parent_pid = int(next(line for line in lines if line.startswith("parent ")).split()[1])
+    assert parent_pid != os.getpid()
+
+    # The child's exit must not have touched the parent's file.
+    assert "exists True" in lines, lines
+    # And it still names the parent, not the child that just died.
+    assert f"owner {parent_pid}" in lines, lines
+    assert "after_close False" in lines, lines
+    assert not os.path.exists(path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_forked_child_is_disarmed_for_cleanup(tmp_path):
+    # The after-fork hook makes the inherited instance inert: cleanup is
+    # disarmed in the child, so neither atexit nor an explicit close() can
+    # unlink the parent's file. The child reports through a pipe and leaves
+    # with os._exit() so pytest's own atexit handlers are not involved.
+    pidfile = pid.PidFile(pidname="disarm", piddir=str(tmp_path))
+    pidfile.create()
+    path = os.path.join(str(tmp_path), "disarm.pid")
+    assert _need_cleanup(pidfile)
+
+    child, status, output = _fork_with_descriptors_closed(lambda: f"{_need_cleanup(pidfile)}:{os.getpid()}")
+
+    assert os.WIFEXITED(status)
+    assert status == 0, output
+    cleanup_flag, child_pid = output.split(":")
+    assert int(child_pid) != os.getpid()
+    # Cleanup was disarmed by the after-fork hook.
+    assert cleanup_flag == "False"
+    # And the parent's file survived the child.
+    assert os.path.exists(path)
+    assert open(path).read().strip() == str(os.getpid())
+
+    pidfile.close()
+    assert not os.path.exists(path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_forked_child_that_creates_cleans_up_its_own_pidfile(tmp_path):
+    # Disarming must not be a blanket suppression: a child that takes
+    # ownership of a pid file by calling create() re-arms cleanup for itself
+    # and has to remove the file when it exits normally, while the parent's
+    # own file stays untouched.
+    child_path = os.path.join(str(tmp_path), "child.pid")
+    script = textwrap.dedent(f"""
+        import os, sys, pid
+
+        parent = pid.PidFile(pidname="parent", piddir={str(tmp_path)!r})
+        parent.create()
+
+        child = os.fork()
+        if child == 0:
+            q = pid.PidFile(pidname="child", piddir={str(tmp_path)!r})
+            q.create()
+            sys.stdout.write("child_created %s\\n" % os.path.exists(q.filename))
+            sys.stdout.flush()
+            sys.exit(0)
+        os.waitpid(child, 0)
+        sys.stdout.write("child_gone %s\\n" % os.path.exists({child_path!r}))
+        sys.stdout.write("parent_intact %s\\n" % os.path.exists(parent.filename))
+        parent.close()
+    """)
+    result = run([sys.executable, "-c", script], stdout=PIPE, stderr=PIPE, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.strip().splitlines()
+
+    assert "child_created True" in lines, lines
+    # The child owned child.pid, so it is the one file that must be gone.
+    assert "child_gone False" in lines, lines
+    assert "parent_intact True" in lines, lines
+    assert not os.path.exists(child_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_forked_child_close_with_explicit_cleanup_keeps_parents_pidfile(tmp_path):
+    # The after-fork hook already disarms cleanup, so a child that has to be
+    # forced into removal `close(cleanup=True)`` is the case that exercises
+    # the pid check in _remove_pidfile() on its own. A child must never be
+    # able to unlink the file its parent still owns, however insistent the
+    # cleanup request (CWE-664).
+    path = os.path.join(str(tmp_path), "owned.pid")
+    script = textwrap.dedent(f"""
+        import os, sys, time, pid
+
+        p = pid.PidFile(pidname="owned", piddir={str(tmp_path)!r})
+        p.create()
+        sys.stdout.write("parent %d\\n" % os.getpid())
+        sys.stdout.flush()
+
+        child = os.fork()
+        if child == 0:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            p.close(cleanup=True)
+            sys.stdout.write("child_removed %s\\n" % os.path.exists({path!r}))
+            sys.stdout.flush()
+            os._exit(0)
+        os.waitpid(child, 0)
+        time.sleep(0.1)
+        sys.stdout.write("parent_intact %s\\n" % os.path.exists({path!r}))
+        sys.stdout.write("owner %s\\n" % open({path!r}).read().strip())
+        p.close()
+    """)
+    result = run([sys.executable, "-c", script], stdout=PIPE, stderr=PIPE, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.strip().splitlines()
+
+    parent_pid = int(next(line for line in lines if line.startswith("parent ")).split()[1])
+    assert parent_pid != os.getpid()
+
+    # The child asked for removal and was refused: the file was still there
+    # when it looked, and it is still there for the parent afterwards.
+    assert "child_removed True" in lines, lines
+    assert "parent_intact True" in lines, lines
+    assert f"owner {parent_pid}" in lines, lines
+
+    assert not os.path.exists(path)

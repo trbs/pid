@@ -1,30 +1,45 @@
-from typing import Any, TextIO
+from dataclasses import dataclass
+import logging
+from typing import TextIO
 
 import msvcrt  # NOQA
 # Using psutil library for windows instead of os.kill call
 import psutil  # type: ignore[import-untyped]
-from .base import DEFAULT_CHMOD, DEFAULT_DIR_MODE, PidFileBase
+from .base import PidFileBase
+from .config import DEFAULT_DIR_MODE, DEFAULT_MODE, PidFileConfig
 from .exceptions import (
     PidFileAlreadyRunningError,
     PidFileConfigurationError,
-    PidFileError,
 )
 
 
-class PidFile(PidFileBase):
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super(PidFile, self).__init__(*args, **kwargs)
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class PidFileConfigWin32(PidFileConfig):
+    """Windows refuses the options that have no meaning there."""
+
+    def _validate_platform(self) -> None:
         if self.allow_samepid:
             raise PidFileConfigurationError("Flag allow_samepid is not supported on non-POSIX systems")
 
-        if self.chmod and self.chmod != DEFAULT_CHMOD:
-            raise PidFileConfigurationError("chmod is not supported on non-POSIX systems")
+        if self.mode is not None and self.mode != DEFAULT_MODE:
+            raise PidFileConfigurationError("mode is not supported on non-POSIX systems")
 
         if self.uid >= 0 or self.gid >= 0:
             raise PidFileConfigurationError("chown is not supported on non-POSIX systems")
 
         if self.mkdir_mode is not None and self.mkdir_mode != DEFAULT_DIR_MODE:
             raise PidFileConfigurationError("mkdir_mode is not supported on non-POSIX systems")
+
+
+class PidFile(PidFileBase):
+    """The Windows PidFile."""
+
+    __slots__ = ()
+
+    _config_class = PidFileConfigWin32
 
     def _inner_check(self, fh: TextIO) -> str:
         # Try to read from file to check if it is locked by the same process
@@ -41,16 +56,14 @@ class PidFile(PidFileBase):
     def _pid_exists(self, pid: int) -> bool:
         return bool(psutil.pid_exists(pid))
 
-    def _flock(self, fileno: int) -> None:
-        if not self.fh:
-            raise PidFileError("Cannot lock pid file because file handle is not set")
-        msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1) # type: ignore
+    def _flock(self, fh: TextIO) -> None:
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore
         # Try to read from file to check if it is actually locked
-        self.fh.seek(0)
-        self.fh.read(1)
+        fh.seek(0)
+        fh.read(1)
 
-    def _chmod(self) -> None:
+    def _chmod(self, fh: TextIO) -> None:
         pass
 
-    def _chown(self) -> None:
+    def _chown(self, fh: TextIO) -> None:
         pass

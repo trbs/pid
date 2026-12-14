@@ -1,8 +1,13 @@
 import os
 import re
 import sys
+import atexit
 import errno
+import stat
+import weakref
 import tempfile
+
+from typing import Any, Protocol
 
 from .exceptions import PidFileConfigurationError
 
@@ -24,6 +29,12 @@ _INVALID_PIDNAME_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 # the same pidname is valid everywhere and a name that silently opens a console
 # or serial port on Windows never appears in working configuration.
 _WINDOWS_RESERVED_NAMES = re.compile(r"^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
+
+
+class _Closable(Protocol):
+    """Anything that can be closed, which is all register_weak_atexit() needs."""
+
+    def close(self) -> None: ...
 
 
 def nofollow_errnos() -> frozenset[int]:
@@ -117,6 +128,34 @@ def lstat_or_none(path: str | bytes) -> os.stat_result | None:
         return None
 
 
+def trusted_uids() -> frozenset[int]:
+    """Return a set of trusted user ids.
+
+    User ids that cannot be an unprivileged local attacker.
+    """
+    uids = [0]
+    if hasattr(os, "geteuid"):
+        uids.append(os.geteuid())
+    if hasattr(os, "getuid"):
+        uids.append(os.getuid())
+    return frozenset(uids)
+
+
+def symlink_is_trusted(st: os.stat_result, parent_st: os.stat_result) -> bool:
+    """Return True if an existing symlink could not have been planted here.
+
+    The link itself must be owned by root or by us, and its parent directory
+    must either be owned by root or by us, or carry the sticky bit -- which
+    stops anyone but the owner from replacing or removing the entry.
+    """
+    trusted = trusted_uids()
+    if st.st_uid not in trusted:
+        return False
+    if parent_st.st_uid in trusted:
+        return True
+    return bool(parent_st.st_mode & stat.S_ISVTX)
+
+
 def make_pid_directory(path: str, mode: int | None) -> None:
     """Create the pid directory and any missing parents with an explicit mode.
 
@@ -127,7 +166,7 @@ def make_pid_directory(path: str, mode: int | None) -> None:
     Only the components this call actually creates are affected. A name that
     already exists is left exactly as it is -- the library never re-modes a
     directory it did not create -- and mkdir() still fails with EEXIST on a
-    symbolic link, so the symlink checks in _make_filename() keep seeing the
+    symbolic link, so the symlink checks in _validate_piddir() keep seeing the
     same filesystem state they saw before.
 
     `mode` is a ceiling, not a floor: the process umask still removes bits from
@@ -171,7 +210,7 @@ def pin_directory(path: str) -> int:
 
     The point of pinning is that a descriptor names an inode, not a path. While
     we hold one, a symlink swap of `path` cannot redirect our opens, which closes
-    the window between the containment check in _make_filename() and the actual
+    the window between the containment check in _validate_piddir() and the actual
     open in _open_pidfile() (CWE-59).
 
     A component walk would be the stronger construction, but it is not viable
@@ -228,6 +267,26 @@ def effective_access(*args, **kwargs) -> bool:
     return os.access(*args, **kwargs)
 
 
+def foreign_caller_stacklevel() -> int:
+    """Stack level of the nearest frame outside this package.
+
+    A deprecation warning is only useful if it names the code that has to
+    change. The level cannot be a constant here: the config is built by a
+    generated ``__init__``, so the depth from ``warnings.warn()`` to the
+    caller differs between ``PidFile(...)`` and a direct ``PidFileConfig(...)``.
+    """
+    level = 1
+    while True:
+        try:
+            frame = sys._getframe(level)
+        except ValueError:  # pragma: no cover - the interpreter frame is always there
+            return level
+        module = str(frame.f_globals.get("__name__", ""))
+        if module != __package__ and not module.startswith(f"{__package__}."):
+            return level
+        level += 1
+
+
 def determine_pid_directory() -> str:
     if sys.platform == "win32":
         if 'APPDATA' in os.environ:
@@ -249,3 +308,39 @@ def determine_pid_directory() -> str:
             return path
 
     return tempfile.gettempdir()
+
+
+def register_weak_atexit(obj: _Closable) -> None:
+    """Register exit cleanup without pinning the object in memory.
+
+    ``atexit.register(obj.close)`` keeps the object alive for the whole
+    life of the process: the bound method holds a strong reference to
+    ``self``, and atexit never unregisters it. An object that the caller
+    abandons then never becomes garbage, so neither it nor the descriptor it
+    pinned to the pid directory is ever released (CWE-775). Referring to the
+    object weakly keeps the promised cleanup at exit while leaving the
+    instance collectable, so ``__del__`` can reclaim resources as soon as
+    the caller drops it.
+    """
+    ref = weakref.ref(obj)
+
+    def cleanup() -> None:
+        target = ref()
+        if target is not None:
+            target.close()
+
+    atexit.register(cleanup)
+
+
+def register_weak_at_fork(obj: Any, method_name: str) -> None:
+    if not hasattr(os, "register_at_fork"):
+        return
+
+    ref = weakref.ref(obj)
+
+    def after_in_child() -> None:
+        target = ref()
+        if target is not None:
+            getattr(target, method_name)()
+
+    os.register_at_fork(after_in_child=after_in_child)

@@ -7,13 +7,18 @@ from .exceptions import (
     PidFileAlreadyRunningError,
     PidFileAlreadyLockedError,
     PidFilePermissionError,
+    PidFileHandleClosedError,
 )
 from .base import (
-    DEFAULT_PID_DIR,
     PID_CHECK_EMPTY,
     PID_CHECK_NOFILE,
     PID_CHECK_SAMEPID,
     PID_CHECK_NOTRUNNING,
+)
+from .config import (
+    DEFAULT_PID_DIR,
+    PinningPolicy,
+    PidFileConfig,
 )
 
 if sys.platform == "win32":
@@ -24,8 +29,6 @@ else:
 try:
     __version__ = importlib.metadata.version("pid")
 except importlib.metadata.PackageNotFoundError:
-    # Not installed (e.g. running from a bare source checkout): fall back so
-    # the public pid.__version__ attribute keeps working.
     __version__ = "0.0.0.dev0"
 
 __all__ = [
@@ -35,11 +38,14 @@ __all__ = [
     'PID_CHECK_NOFILE',
     'PID_CHECK_SAMEPID',
     'PID_CHECK_NOTRUNNING',
+    'PinningPolicy',
     'PidFile',
+    'PidFileConfig',
     'PidFileError',
     'PidFileConfigurationError',
     'PidFileUnreadableError',
     'PidFileAlreadyRunningError',
     'PidFileAlreadyLockedError',
     'PidFilePermissionError',
+    'PidFileHandleClosedError',
 ]

@@ -49,12 +49,30 @@ Changelog
    Such an attempt now raises `PidFileAlreadyLockedError` before the file is
    modified, and its permissions are left untouched.
 - Directories the library creates are made with `mkdir_mode` (default
-   `pid.base.DEFAULT_DIR_MODE`, `0o755`) instead of the `0o777 & ~umask` that
+   `pid.config.DEFAULT_DIR_MODE`, `0o755`) instead of the `0o777 & ~umask` that
    `os.makedirs()` uses (CWE-276). Under a permissive umask that default left a
    world-writable pid directory with no sticky bit, so another user who reached
    it could rename or unlink the pid file inside. The mode now applies to every
    level that is created, not just the last one, and never to a directory that
    already existed. `mkdir_mode=None` restores the previous behaviour.
+- The `chmod` option is renamed to `mode`.
+- Configuration is now immutable after creating the PidFile object.
+- New `piddir_pinning` option which pins the directory containing the pidfile
+   and binds operations to that specific directory.
+- Instantiating PidFile is now eager about resolving and is side-effect free.
+   It works out the location and validates the configuration, so an invalid
+   configuration now raises `PidFileConfigurationError` at construction instead
+   of at the first use.
+- Add `lazy=True` to make setup lazy again.
+- `check()` no longer raises `ValueError: I/O operation on closed file` after
+   `close()`. The closed handle is dropped, not kept as a dangling attribute,
+   so the query reopens the file instead of reading from it.
+- The pid is resolved when the file is created, not when the instance is
+   constructed, so a process that forks after building a `PidFile` records the
+   pid of whoever owns the file.
+- The platform hooks `_flock()`, `_chmod()` and `_chown()` now receive the file
+   handle as method argument. This only affects subclasses that override them.
+- A forked child no longer removes the pid file of its parent (CWE-664).
 
 3.0.5
 -----

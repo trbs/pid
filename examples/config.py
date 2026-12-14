@@ -5,7 +5,7 @@ Run it with::
     uv run python examples/config.py
 
 Shows the knobs worth knowing about: an explicit ``pidname`` and ``piddir``,
-skipping the automatic ``.pid`` postfix, the file mode (``chmod``), ownership
+skipping the automatic ``.pid`` postfix, the file mode (``mode``), ownership
 (``uid``/``gid``) and the fallback to the system temporary directory.
 """
 
@@ -48,9 +48,9 @@ def main() -> None:
         print(describe(piddir, "worker", enforce_dotpid_postfix=False))
 
         # The default mode is world readable; 0o600 keeps the pid private and
-        # chmod=None leaves the file at the 0o600 it is created with.
-        print(describe(piddir, "private", chmod=0o600))
-        print(describe(piddir, "unset", chmod=None))
+        # mode=None leaves the file at the 0o600 it is created with.
+        print(describe(piddir, "private", mode=0o600))
+        print(describe(piddir, "unset", mode=None))
 
         # chown needs root, so only attempt it when we actually are root.
         if os.geteuid() == 0:
