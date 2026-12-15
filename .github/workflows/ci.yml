@@ -24,6 +24,7 @@ jobs:
       - name: Lint
         run: uv run ruff check .
       - name: Type check
+        if: ${{ matrix.python-version != 'pypy-3.11' }}
         run: uv run mypy src tests
       - name: Test
         run: uv run pytest --cov=pid
