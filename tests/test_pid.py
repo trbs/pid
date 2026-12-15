@@ -2241,6 +2241,7 @@ def test_pid_abandoned_check_releases_pinned_directory_fd(tmp_path):
     assert _fd_is_open(pin_fd)
 
     del pidfile
+    gc.collect()
 
     assert not _fd_is_open(pin_fd), "pinned directory descriptor leaked"
 
@@ -2273,6 +2274,7 @@ def test_pid_abandoned_created_pidfile_is_cleaned_up(tmp_path):
     assert os.path.exists(filename)
 
     del pidfile
+    gc.collect()
 
     assert not os.path.exists(filename), "abandoned pid file was not removed"
     assert not _fd_is_open(pin_fd), "pinned directory descriptor leaked"
@@ -2287,6 +2289,7 @@ def test_pid_abandoned_instance_becomes_collectable(tmp_path):
     pidfile.setup()
     ref = weakref.ref(pidfile)
     del pidfile
+    gc.collect()
 
     assert ref() is None, "instance kept alive by a strong atexit reference"
 
@@ -2301,6 +2304,7 @@ def test_pid_destruction_honours_register_atexit_false(tmp_path):
     pin_fd = _pin_fd(pidfile)
 
     del pidfile
+    gc.collect()
 
     assert filename is not None
     assert pin_fd is not None
@@ -2327,6 +2331,7 @@ def test_pid_explicit_close_then_destruction_is_idempotent(tmp_path):
     assert os.path.exists(filename)
 
     del pidfile
+    gc.collect()
 
     assert not os.path.exists(filename)
     assert not _fd_is_open(pin_fd)
@@ -2351,6 +2356,7 @@ def test_pid_destruction_never_raises(tmp_path):
     ref = weakref.ref(pidfile)
 
     del pidfile
+    gc.collect()
 
     assert ref() is None, "instance was not collected"
     assert calls == [1], "finalizer did not attempt cleanup"
@@ -2369,6 +2375,7 @@ def test_pid_destruction_of_half_built_instance_is_safe(tmp_path):
 
     ref = weakref.ref(pidfile)
     del pidfile
+    gc.collect()
 
     assert ref() is None, "half-built instance was not collectable"
 
@@ -3594,6 +3601,7 @@ def test_pid_strict_pinning_adopts_a_directory_created_after_setup(tmp_path):
 def test_pid_rejected_construction_leaves_no_pin(tmp_path):
     # A refused configuration must not leak the descriptor it opened on the way
     # to being rejected.
+    gc.collect()
     before = len(os.listdir("/dev/fd")) if os.path.isdir("/dev/fd") else -1
 
     for _ in range(20):

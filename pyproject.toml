@@ -25,11 +25,13 @@ classifiers = [
 ]
 dependencies = ["psutil>=5.4.8; sys_platform == 'win32'"]
 
-[project.optional-dependencies]
-tests = ["pytest", "pytest-cov"]
-
 [dependency-groups]
-dev = ["ruff", "mypy"]
+dev = [
+    "ruff",
+    "mypy",
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/trbs/pid/"
