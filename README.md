@@ -114,6 +114,16 @@ portable. A `PidFileConfigurationError` is raised for names that:
 Names are measured in bytes, and the limit applies to the final component, so
 `PidFile(pidname="/run/foo/.hidden")` is refused for its file part.
 
+`pidname` accepts a string or `os.PathLike[str]` (such as `pathlib.Path`). If it
+includes a directory and `piddir` is omitted, the path is split into its
+directory and file name:
+
+```python
+pidfile = PidFile(BASE_DIR / "run" / "service.pid")
+```
+
+If `piddir` is set separately, `pidname` must be a single file name.
+
 Pid file mode
 -------------
 

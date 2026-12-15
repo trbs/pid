@@ -99,8 +99,8 @@ class PidFileBase:
 
     def __init__(
         self,
-        pidname: str | None = None,
-        piddir: str | None = None,
+        pidname: str | os.PathLike[str] | None = None,
+        piddir: str | os.PathLike[str] | None = None,
         enforce_dotpid_postfix: bool = True,
         register_term_signal_handler: bool | str | Callable[..., None] = "auto",
         register_atexit: bool = True,
@@ -212,6 +212,10 @@ class PidFileBase:
         config = self._config
         pidname = config.pidname
         piddir = config.piddir
+        if pidname is not None:
+            pidname = os.fspath(pidname)
+        if piddir is not None:
+            piddir = os.fspath(piddir)
         if pidname is None:
             argv_basename = os.path.basename(sys.argv[0]) if sys.argv else ""
             if not argv_basename:

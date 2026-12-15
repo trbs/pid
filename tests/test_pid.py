@@ -156,6 +156,34 @@ def test_pid_piddir_exists_as_file():
                 pass
 
 
+def test_pid_accepts_pathlike_piddir(tmp_path):
+    piddir = tmp_path / "run"
+    piddir.mkdir()
+
+    config = pid.PidFileConfig(pidname="worker", piddir=piddir)
+    assert config.piddir == piddir
+
+    pidfile = pid.PidFile(pidname="worker", piddir=piddir)
+    assert pidfile.piddir == os.fspath(piddir)
+    with pidfile:
+        assert pidfile.filename == os.path.join(str(piddir), "worker.pid")
+
+
+def test_pid_accepts_pathlike_pidname(tmp_path):
+    piddir = tmp_path / "run"
+    piddir.mkdir()
+    pidpath = piddir / "service.pid"
+
+    config = pid.PidFileConfig(pidname=pidpath)
+    assert config.pidname == pidpath
+
+    pidfile = pid.PidFile(pidpath)
+    assert pidfile.pidname == "service.pid"
+    assert pidfile.piddir == os.fspath(piddir)
+    with pidfile:
+        assert pidfile.filename == os.fspath(pidpath)
+
+
 def test_pid_no_term_signal():
     def _noop(*args, **kwargs):
         pass

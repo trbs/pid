@@ -77,8 +77,8 @@ _UNSET: Final = _UnsetType.UNSET
 
 @dataclass(frozen=True, slots=True)
 class PidFileConfig:
-    pidname: str | None = None
-    piddir: str | None = None
+    pidname: str | os.PathLike[str] | None = None
+    piddir: str | os.PathLike[str] | None = None
     enforce_dotpid_postfix: bool = True
     register_term_signal_handler: bool | str | Callable[..., None] = "auto"
     register_atexit: bool = True
@@ -148,9 +148,15 @@ class PidFileConfig:
     def _validate_pidname(self) -> None:
         if self.pidname is None:
             return
-        if not isinstance(self.pidname, str):
-            raise PidFileConfigurationError("pidname must be a string or None")
-        if len(self.pidname) > PIDNAME_MAX:
+        if not isinstance(self.pidname, (str, os.PathLike)):
+            raise PidFileConfigurationError("pidname must be a string or path-like object, or None")
+        try:
+            pidname = os.fspath(self.pidname)
+        except TypeError as exc:
+            raise PidFileConfigurationError("pidname must resolve to a string path") from exc
+        if not isinstance(pidname, str):
+            raise PidFileConfigurationError("pidname must resolve to a string path")
+        if len(pidname) > PIDNAME_MAX:
             raise PidFileConfigurationError(f"pidname must be at most {PIDNAME_MAX} characters")
 
     def _validate_piddir(self) -> None:
