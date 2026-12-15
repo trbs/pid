@@ -26,6 +26,9 @@ jobs:
       - name: Type check
         if: ${{ matrix.python-version != 'pypy-3.11' }}
         run: uv run mypy src tests examples
+      - name: Windows-targeted public typing check
+        if: ${{ matrix.python-version == '3.11' && matrix.os == 'ubuntu-latest' }}
+        run: uv run mypy --platform win32 tests/typing_smoke.py
       - name: Test
         run: uv run pytest --cov=pid
 
@@ -37,6 +40,24 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
       - name: Build sdist and wheel
         run: uv build
+      - name: Verify PEP 561 marker in distributions
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import tarfile
+          import zipfile
+
+          wheel = next(Path("dist").glob("*.whl"))
+          with zipfile.ZipFile(wheel) as archive:
+              assert "pid/py.typed" in archive.namelist()
+
+          sdist = next(Path("dist").glob("*.tar.gz"))
+          with tarfile.open(sdist) as archive:
+              assert any(
+                  name.endswith("/src/pid/py.typed")
+                  for name in archive.getnames()
+              )
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: dist
