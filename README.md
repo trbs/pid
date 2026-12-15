@@ -68,6 +68,27 @@ Later operations like open, stat and unlink happen relative to that descriptor,
 so a symlink swap of the directory after setup cannot redirect the pid file
 somewhere else.
 
+If a pid file is a symlink on purpose it can opt out with `allow_symlink=True`.
+This disables `O_NOFOLLOW` and the containment check, so the pid is written to
+the file the link points at, even when that file lives outside the pid
+directory. Note that pinning does not limit an absolute symlink: once the
+flag is on, the writing of the pidfile can leaves the pid directory. What stays
+enforced is the boundary on the file that is finally opened: By default it must
+be a regular file, it must not be a hard link, and it must not be owned by
+another user. A symlinked *pid directory* is still subject to the usual trust
+decision and is refused when it is foreign owned.
+
+Because `pid` never creates a symlink itself, the symlinked pid file name
+always predates the run, and cleanup reflects that, i
+
+- The link points at an existing file. `create()` writes the pid into that
+  file, and `close()` empties it instead of removing it. The link is left
+  exactly where it was, since removing it would delete a name that was never
+  ours.
+- The link is dangling. `create()` creates the file behind it, so that file is
+  ours and `close()` removes it. The link itself is kept. `check()` reports
+  `PID_CHECK_NOFILE` while the link dangles.
+
 On Windows there is no `openat()`, so this descriptor relative containment is
 unavailable and the library falls back to a path based open. The symlink checks
 still apply, but they remain a check-then-use race there.

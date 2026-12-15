@@ -73,6 +73,7 @@ class PidFileBase:
     __piddir_pid: int | None
     __piddir_pinned: bool
     __cleanup_registered: bool
+    __created_symlink_target: str | None
 
     __slots__ = (
         "_config",
@@ -90,6 +91,7 @@ class PidFileBase:
         "__piddir_pid",
         "__piddir_pinned",
         "__cleanup_registered",
+        "__created_symlink_target",
         "__weakref__",
     )
 
@@ -116,6 +118,7 @@ class PidFileBase:
         piddir_pinning: PinningPolicy | str = PinningPolicy.AUTO,
         create_piddir_on_setup: bool = False,
         fsync: bool = False,
+        allow_symlink: bool = False,
         chmod: int | None | _UnsetType = _UNSET,
     ):
         config = self._config_class(
@@ -138,6 +141,7 @@ class PidFileBase:
             piddir_pinning=piddir_pinning,
             create_piddir_on_setup=create_piddir_on_setup,
             fsync=fsync,
+            allow_symlink=allow_symlink,
             chmod=chmod,
         )
         self._config = config
@@ -155,6 +159,7 @@ class PidFileBase:
         self.__piddir_pid = None
         self.__piddir_pinned = False
         self.__cleanup_registered = False
+        self.__created_symlink_target = None
 
         if not config.lazy:
             self.setup()
@@ -308,12 +313,14 @@ class PidFileBase:
 
         # O_NOFOLLOW only protects the last path component, so make sure the
         # pid file was not redirected out of the pid directory by a symlinked
-        # intermediate directory (CWE-59).
-        real_piddir = os.path.realpath(piddir)
-        real_filename = os.path.realpath(self.__filename or "")
-        if self.__filename and not is_within_directory(real_filename, real_piddir):
-            raise PidFileError(
-                f"Pid file '{self.__filename}' resolves outside of pid file directory '{piddir}'")
+        # intermediate directory (CWE-59). allow_symlink gives that up on
+        # purpose: the pid file is then allowed to resolve outside piddir.
+        if not self._config.allow_symlink:
+            real_piddir = os.path.realpath(piddir)
+            real_filename = os.path.realpath(self.__filename or "")
+            if self.__filename and not is_within_directory(real_filename, real_piddir):
+                raise PidFileError(
+                    f"Pid file '{self.__filename}' resolves outside of pid file directory '{piddir}'")
 
     def _pin_piddir(self, piddir: str) -> None:
         if self.__piddir_pinned:
@@ -426,11 +433,13 @@ class PidFileBase:
 
         # O_NOFOLLOW is not available on all platforms (e.g. Windows), where
         # this racy check is the only protection we can offer.
-        if not hasattr(os, "O_NOFOLLOW") and os.path.islink(self.__filename):
-            raise PidFileError(
-                f"Refusing to use pid file '{self.__filename}' for {purpose} because it is a symbolic link")
+        if not self._config.allow_symlink:
+            if not hasattr(os, "O_NOFOLLOW") and os.path.islink(self.__filename):
+                raise PidFileError(
+                    f"Refusing to use pid file '{self.__filename}' for {purpose} because it is a symbolic link")
 
-        flags |= getattr(os, "O_NOFOLLOW", 0)
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+
         file_mode = 0o600 if self._config.mode is not None else 511
         try:
             if self.__piddir_fd is not None and self.__pidname is not None:
@@ -444,6 +453,13 @@ class PidFileBase:
                 fd = os.open(self.__filename, flags, file_mode)
         except OSError as exc:
             if exc.errno in O_NOFOLLOW_ERRNOS:
+                # With allow_symlink the flag is not set, so these errnos can no
+                # longer mean "we refused a link"; they mean the link genuinely
+                # loops and there is no file to be had.
+                if self._config.allow_symlink:
+                    raise PidFileError(
+                        f"Pid file '{self.__filename}' could not be opened for {purpose}: "
+                        "the symbolic link does not resolve to a file") from exc
                 raise PidFileError(
                     f"Refusing to use pid file '{self.__filename}' for {purpose} because it is a symbolic link")
             if exc.errno == errno.EBADF and self.__piddir_fd is not None:
@@ -600,6 +616,71 @@ class PidFileBase:
         except OSError:
             return None
 
+    def _resolve_dangling_target(self) -> str | None:
+        """Return the target path if the pid file name is a dangling symlink."""
+        filename = self.__filename
+        if filename is None:
+            return None
+
+        st = lstat_or_none(filename)
+        if st is None or not stat.S_ISLNK(st.st_mode):
+            return None
+
+        try:
+            os.stat(filename)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                return os.path.realpath(filename)
+            # Cannot tell whether the target exists, so assume it is not ours.
+            return None
+        return None
+
+    def _empty_symlinked_target(self, fh: TextIO) -> None:
+        """Empty the file behind a symlinked pid file name instead of removing it.
+
+        If the target file exists before it is not ours to remove.
+        Since we already write the pid to it, we can empty it to avoid leaving
+        a stale pid behind.
+        """
+        if not self._config.allow_symlink or self.__created_symlink_target is not None:
+            return
+
+        st = self._stat_pidfile()
+        if st is None or not stat.S_ISLNK(st.st_mode):
+            return
+
+        try:
+            fh.seek(0)
+            fh.truncate()
+        except (OSError, ValueError) as exc:
+            # Best effort: the target is somebody else's file and may well be
+            # read-only to us. Failing here must not fail close().
+            logger.debug("%r could not empty the pid file behind the symlink: %s", self, exc)
+
+    def _remove_created_symlink_target(self) -> None:
+        """Remove the file create() made behind a dangling symlink."""
+        target = self.__created_symlink_target
+        self.__created_symlink_target = None
+        if target is None:
+            return
+
+        try:
+            st = os.stat(target)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.debug("%r could not stat the pid file it created at %s: %s", self, target, exc)
+            return
+
+        current = (st.st_ino, st.st_dev)
+        if self.__fh_identity is not None and current != self.__fh_identity:
+            logger.debug(
+                "%r leaving pid file in place: inode changed from %s to %s",
+                self, self.__fh_identity, current)
+            return
+
+        os.unlink(target)
+
     def _remove_pidfile(self) -> None:
         if self.__cleanup_pid is not None and os.getpid() != self.__cleanup_pid:
             # Only the process that armed cleanup may remove the file. A forked
@@ -614,7 +695,19 @@ class PidFileBase:
             return
 
         st = self._stat_pidfile()
-        if st is None or not stat.S_ISREG(st.st_mode):
+        if st is None:
+            return
+
+        if self._config.allow_symlink:
+            # With allow_symlink the name is allowed to be a symlink, and a
+            # symlink is never ours to remove as PidFile does not create symlinks.
+            # The only file we may remove is the one create() made behind a
+            # dangling link. Everything else is left exactly as we found it.
+            if stat.S_ISLNK(st.st_mode):
+                self._remove_created_symlink_target()
+                return
+
+        if not stat.S_ISREG(st.st_mode):
             return
 
         if self.__fh_identity is not None:
@@ -647,7 +740,19 @@ class PidFileBase:
             if st is None or (not stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)):
                 return PID_CHECK_NOFILE
 
-            with self._open_pidfile() as fh:
+            try:
+                fh_ctx = self._open_pidfile()
+            except OSError as exc:
+                # With allow_symlink a dangling link is a legitimate state the
+                # operator declared, and open() reports it as ENOENT: there is
+                # genuinely no pid file to read. Without the flag the same link
+                # is refused as tampering, so this only triggers when the knob
+                # is on. PidFileError subclasses are not OSError, so the
+                # refusal messages pass through untouched.
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR) and self._config.allow_symlink:
+                    return PID_CHECK_NOFILE
+                raise
+            with fh_ctx as fh:
                 return self._inner_check(fh)
 
         return self._inner_check(self.__fh)
@@ -708,8 +813,14 @@ class PidFileBase:
                     fh = None
 
         if fh is None:
+            # With allow_symlink, a dangling link means the file behind it does
+            # not exist yet and open(O_CREAT) will make it so that file is ours
+            # and cleanup may remove it so record the target path to remove it later.
+            created_symlink_target = self._resolve_dangling_target() if self._config.allow_symlink else None
+
             fh = self._open_pidfile(create=True)
             self.__fh = fh
+            self.__created_symlink_target = created_symlink_target
             # Remember which inode we actually took ownership of, so close() can
             # tell our file from one that was swapped in later (CWE-367).
             st = os.fstat(fh.fileno())
@@ -790,6 +901,10 @@ class PidFileBase:
         try:
             if fh is None:
                 return
+            if cleanup:
+                # Emptying of symlink target has to happen while the handle is
+                # still open: it is the only guaranteed reference to the inode we claimed.
+                self._empty_symlinked_target(fh)
             fh.close()
         except IOError as exc:
             # ignore error when file was already closed

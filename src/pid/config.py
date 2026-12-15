@@ -96,6 +96,7 @@ class PidFileConfig:
     piddir_pinning: PinningPolicy | str = PinningPolicy.AUTO
     create_piddir_on_setup: bool = False
     fsync: bool = False
+    allow_symlink: bool = False
 
     # Deprecated alias for `mode`, kept for backwards compatibility
     chmod: int | None | _UnsetType = field(default=_UNSET, repr=False, compare=False)

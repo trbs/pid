@@ -1045,6 +1045,298 @@ def test_pid_symlink_refusals_are_pidfileerror():
         pid.PidFile(pidname="mid/victim", piddir=piddir).create()
 
 
+def test_pid_allow_symlink_defaults_to_false():
+    assert pid.PidFile().config.allow_symlink is False
+
+
+def test_pid_allow_symlink_is_keyword_and_positional_safe(tmp_path):
+    """The new kwarg sits after fsync and does not shift the others."""
+    pf = pid.PidFile("daemon.pid", str(tmp_path), True, allow_symlink=True)
+    assert pf.pidname == "daemon.pid"
+    assert pf.piddir == str(tmp_path)
+    assert pf.config.enforce_dotpid_postfix is True
+    assert pf.config.allow_symlink is True
+    assert pf.config.allow_hardlink is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_opt_out_follows_link_in_piddir():
+    # Deliberate opt-out for callers that symlink the pid file on purpose.
+    # It is off by default and weakens the CWE-59 protection, which the docs
+    # state. The write lands in the target, not in a new file at the name.
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "target")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+
+    pidfile = pid.PidFile(pidname="symlinked", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(target, pidfile.filename)
+
+    with pidfile:
+        assert os.path.islink(pidfile.filename)
+        assert open(target, "r").read().strip() == str(os.getpid())
+        # the name is still a link, not a regular file we replaced it with
+        assert os.path.islink(pidfile.filename)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_escapes_piddir():
+    # The knob genuinely relaxes the containment check: an absolute link out
+    # of the pid directory is followed. This is the documented consequence and
+    # is what makes the knob usable for a deliberate external target.
+    piddir = tempfile.mkdtemp()
+    outside = tempfile.mkdtemp()
+    target = os.path.join(outside, "victim")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+
+    pidfile = pid.PidFile(pidname="escaping", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(target, pidfile.filename)
+
+    with pidfile:
+        assert open(target, "r").read().strip() == str(os.getpid())
+        assert not os.path.exists(os.path.join(outside, "escaping.pid"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_close_empties_target_and_keeps_link():
+    # The link is not ours to remove, so cleanup empties the target instead.
+    # create() already destroyed the target's original content, so emptying
+    # adds no loss and leaves the operator's link exactly where it was.
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "target")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+
+    pidfile = pid.PidFile(pidname="symlinked", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(target, pidfile.filename)
+
+    pidfile.create()
+    assert open(target, "r").read().strip() == str(os.getpid())
+    pidfile.close()
+
+    assert os.path.islink(pidfile.filename)
+    assert os.path.exists(target)
+    assert open(target, "r").read() == ""
+    # the emptied target reads as an empty pid file, not as a missing one
+    assert pidfile.check() == pid.PID_CHECK_EMPTY
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_dangling_target_is_created_and_removed():
+    # A dangling link is a state the operator declared. open(O_CREAT) makes
+    # the file behind it, so that file is ours and cleanup removes it; the
+    # link itself was planted by somebody else and always stays.
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "missing")
+
+    pidfile = pid.PidFile(pidname="dangling", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(target, pidfile.filename)
+
+    # Nothing to read while the link dangles: not an error, not tampering.
+    assert pidfile.check() == pid.PID_CHECK_NOFILE
+
+    pidfile.create()
+    assert os.path.exists(target)
+    assert open(target, "r").read().strip() == str(os.getpid())
+    assert os.path.islink(pidfile.filename)
+
+    pidfile.close()
+    assert not os.path.exists(target)
+    assert os.path.islink(pidfile.filename)
+    assert pidfile.check() == pid.PID_CHECK_NOFILE
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_foreign_owned_target_is_still_refused():
+    # The knob relaxes symlink handling only. The foreign-owner guard still
+    # stands between us and another user's file, so the opt-out cannot be
+    # turned into an arbitrary-write primitive.
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "victim")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+
+    pidfile = pid.PidFile(pidname="symlinked", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(target, pidfile.filename)
+
+    with _foreign_owner():
+        with pytest.raises(pid.PidFilePermissionError):
+            pidfile.create()
+
+    assert open(target, "r").read() == "99999\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_hardlinked_target_is_still_refused():
+    # allow_symlink must not smuggle a hardlinked target past the hardlink
+    # guard: the target has more than one name either way.
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "victim")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+    os.link(target, os.path.join(piddir, "extra"))
+
+    pidfile = pid.PidFile(pidname="symlinked", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(target, pidfile.filename)
+
+    with pytest.raises(pid.PidFileError):
+        pidfile.create()
+
+    assert open(target, "r").read() == "99999\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_non_regular_target_is_still_refused():
+    # The regular-file check runs on the descriptor we actually opened, so a
+    # link to a directory is refused even with the knob on.
+    piddir = tempfile.mkdtemp()
+    os.mkdir(os.path.join(piddir, "a_dir"))
+
+    pidfile = pid.PidFile(pidname="symlinked", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(os.path.join(piddir, "a_dir"), pidfile.filename)
+
+    with pytest.raises(pid.PidFileError):
+        pidfile.check()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_untrusted_symlinked_piddir_is_still_refused():
+    # The piddir trust decision is separate from the pid file one and is not
+    # relaxed by the knob: a foreign owned symlinked piddir stays refused.
+    piddir = tempfile.mkdtemp()
+    real = tempfile.mkdtemp()
+    linked = os.path.join(piddir, "linked")
+    os.symlink(real, linked)
+
+    with patch("pid.base.symlink_is_trusted", return_value=False):
+        with pytest.raises(pid.PidFileError):
+            pid.PidFile(pidname="symlinked", piddir=linked, allow_symlink=True).create()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_loop_reports_no_resolution():
+    # With the flag off, ELOOP means "we refused a link". With the knob on we
+    # never refused, so the message has to say the link does not resolve.
+    piddir = tempfile.mkdtemp()
+    first = os.path.join(piddir, "loop.pid")
+    os.symlink(os.path.join(piddir, "other.pid"), first)
+    os.symlink(first, os.path.join(piddir, "other.pid"))
+
+    with pytest.raises(pid.PidFileError) as refused:
+        pid.PidFile(pidname="loop", piddir=piddir).create()
+    assert "symbolic link" in str(refused.value)
+
+    with pytest.raises(pid.PidFileError) as unresolved:
+        pid.PidFile(pidname="loop", piddir=piddir, allow_symlink=True).create()
+    assert "does not resolve to a file" in str(unresolved.value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_refusals_are_pidfileerror():
+    # Whatever the knob relaxes, what is left must stay catchable under the
+    # same type as the other symlink refusals.
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "victim")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+    os.link(target, os.path.join(piddir, "extra"))
+    os.symlink(target, os.path.join(piddir, "symlinked.pid"))
+
+    with pytest.raises(pid.PidFileError):
+        pid.PidFile(pidname="symlinked", piddir=piddir, allow_symlink=True).create()
+
+    assert open(target, "r").read() == "99999\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_default_still_refuses(tmp_path):
+    # The default must be byte for byte the old behaviour.
+    target = os.path.join(str(tmp_path), "victim")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+    link = os.path.join(str(tmp_path), "symlinked.pid")
+    os.symlink(target, link)
+
+    with pytest.raises(pid.PidFileError):
+        pid.PidFile(pidname="symlinked", piddir=str(tmp_path)).create()
+
+    assert open(target, "r").read() == "99999\n"
+    assert os.path.islink(link)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_decorator_takes_the_knob():
+    # The decorator forwards to the constructor, so the opt-out has to be
+    # reachable from there too.
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "target")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+    os.symlink(target, os.path.join(piddir, "decorated.pid"))
+
+    from pid.decorator import pidfile
+
+    @pidfile("decorated", piddir=piddir, allow_symlink=True)
+    def _run():
+        return open(target, "r").read().strip()
+
+    assert _run() == str(os.getpid())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_close_is_idempotent():
+    # A second close() must not try to empty or remove anything again, and in
+    # particular must not touch the target a second time through a new inode.
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "target")
+    with open(target, "w") as fh:
+        fh.write("99999\n")
+
+    pidfile = pid.PidFile(pidname="symlinked", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(target, pidfile.filename)
+
+    pidfile.create()
+    pidfile.close()
+    pidfile.close()
+
+    assert os.path.islink(pidfile.filename)
+    assert open(target, "r").read() == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_pid_allow_symlink_dangling_target_swapped_before_close_is_left_alone():
+    # If somebody replaces the target inode while we hold the file, cleanup
+    # must not remove the file that is now behind the name (CWE-367).
+    piddir = tempfile.mkdtemp()
+    target = os.path.join(piddir, "missing")
+
+    pidfile = pid.PidFile(pidname="dangling", piddir=piddir, allow_symlink=True)
+    assert pidfile.filename is not None
+    os.symlink(target, pidfile.filename)
+
+    pidfile.create()
+    claimed = os.stat(target)
+
+    os.unlink(target)
+    with open(target, "w") as fh:
+        fh.write("somebody else\n")
+
+    pidfile.close()
+
+    assert os.path.exists(target)
+    assert open(target, "r").read() == "somebody else\n"
+    assert os.stat(target).st_ino != claimed.st_ino
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
 def test_pid_symlink_trust_predicate():
     # The foreign-uid branches cannot be exercised end-to-end by a single
@@ -2680,6 +2972,7 @@ def test_pid_attributes_are_read_only(tmp_path, name):
         "allow_samepid",
         "allow_hardlink",
         "allow_foreign_owner",
+        "allow_symlink",
         "enforce_dotpid_postfix",
         "lock_pidfile",
         "register_atexit",
@@ -2693,10 +2986,10 @@ def test_pid_attributes_are_read_only(tmp_path, name):
     ],
 )
 def test_pid_knobs_are_only_on_the_config(name):
-    # The config is canonical; mirroring all eighteen knobs as properties
+    # The config is canonical; mirroring all of these knobs as properties
     # bought nothing. pidfile.config.<knob> is the one way to read them. The
-    # nineteenth field, `chmod`, is the deprecated alias for `mode` and is
-    # listed too, since it still has to resolve.
+    # last field, `chmod`, is the deprecated alias for `mode` and is listed
+    # too, since it still has to resolve.
     pidfile = pid.PidFile(pidname="knobs")
 
     assert not hasattr(pidfile, name)
