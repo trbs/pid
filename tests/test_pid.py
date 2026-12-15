@@ -25,6 +25,7 @@ from pid.utils import (
     foreign_caller_stacklevel,
     has_separator,
     make_pid_directory,
+    pin_directory,
     symlink_is_trusted,
     trusted_uids,
     validate_pidname,
@@ -3685,6 +3686,42 @@ def test_pid_piddir_fd_is_not_exposed(tmp_path):
     assert _pin_fd(pidfile) is not None
 
     pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX directory pinning")
+def test_pin_directory_uses_strict_posix_flags(tmp_path):
+    st = os.stat(tmp_path)
+    directory_flag: int = getattr(os, "O_DIRECTORY")
+    nofollow_flag: int = getattr(os, "O_NOFOLLOW")
+    expected_flags = os.O_RDONLY | directory_flag | nofollow_flag
+
+    with (
+        patch("pid.utils.os.open", return_value=123) as os_open,
+        patch("pid.utils.os.fstat", return_value=st),
+        patch("pid.utils.os.stat", return_value=st),
+    ):
+        fd = pin_directory(str(tmp_path))
+
+    assert fd == 123
+    os_open.assert_called_once_with(
+        os.path.realpath(str(tmp_path)),
+        expected_flags,
+    )
+
+
+def test_pin_directory_refuses_windows():
+    with patch("pid.utils.sys.platform", "win32"):
+        with pytest.raises(NotImplementedError, match="not supported on Windows"):
+            pin_directory("/tmp")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX directory pinning")
+@pytest.mark.parametrize("flag_name", ["O_DIRECTORY", "O_NOFOLLOW"])
+def test_pin_directory_refuses_missing_posix_flag(tmp_path, monkeypatch, flag_name):
+    monkeypatch.delattr(os, flag_name, raising=False)
+
+    with pytest.raises(NotImplementedError, match="requires os.O_DIRECTORY and os.O_NOFOLLOW"):
+        pin_directory(str(tmp_path))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")

@@ -240,10 +240,21 @@ def pin_directory(path: str) -> int:
     consult the path again. Closing that window needs a component walk, which
     the platform refuses.
 
-    Caller owns the descriptor and must close it. Raises OSError on refusal.
+    Caller owns the descriptor and must close it. Raises OSError on refusal
+    and NotImplementedError when directory pinning flags are unavailable.
     """
+    if sys.platform == "win32":
+        raise NotImplementedError("Directory pinning is not supported on Windows")
+
+    try:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    except AttributeError as exc:
+        raise NotImplementedError(
+            "pin_directory requires os.O_DIRECTORY and os.O_NOFOLLOW"
+        ) from exc
+
     real = os.path.realpath(path)
-    fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(real, flags)
 
     try:
         pinned = os.fstat(fd)
