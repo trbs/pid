@@ -4249,3 +4249,238 @@ def test_fsync_knob(tmp_path):
         assert pidfile.filename is not None
         assert open(pidfile.filename, "r").read() == f"{os.getpid()}\n"
         pidfile.close()
+
+
+# ---------------------------------------------------------------------------
+# Monitoring a pid file we do not own, and the uid/gid chown options.
+#
+# Both are legitimate uses of the library that the 4.0 protections must not
+# refuse: a monitor that only reads a service-owned pid file, and a service
+# that chowns its own pid file to another user and later has to recognise it.
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _pidfile_owned_by(uid: int, mode: int = 0o644):
+    """Report every pid file as owned by `uid`, without needing privileges.
+
+    A real chown to a foreign uid needs root, so the ownership the checks
+    consult is faked at the single place it is read: os.fstat() in pid.base.
+    The inode and device are carried through untouched, so the inode guards
+    keep working exactly as they do for real.
+    """
+    real_fstat = os.fstat
+
+    def fstat_as(fd):
+        st = real_fstat(fd)
+        return os.stat_result((
+            stat.S_IFREG | mode, st.st_ino, st.st_dev, 1,
+            uid, st.st_gid, st.st_size, st.st_atime, st.st_mtime, st.st_ctime,
+        ))
+
+    with patch("pid.base.os.fstat", fstat_as):
+        yield
+
+
+def _read_only_piddir(tmp_path, name="svc.pid", content="4242\n"):
+    """A pid directory a monitor can read and traverse but not write."""
+    piddir = os.path.join(str(tmp_path), "service")
+    os.makedirs(piddir)
+    with open(os.path.join(piddir, name), "w") as fh:
+        fh.write(content)
+    os.chmod(piddir, 0o555)
+    return piddir
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses the permission bits")
+def test_monitor_reads_a_pidfile_from_a_read_only_piddir(tmp_path):
+    """check() needs R_OK and X_OK on piddir, and nothing more.
+
+    This is the monitoring use case: the directory belongs to the service, the
+    monitor merely looks. Requiring W_OK here refused a monitor that could be
+    served entirely by reads, and it refused it at construction.
+    """
+    piddir = _read_only_piddir(tmp_path)
+
+    assert pid.PidFile(pidname="svc.pid", piddir=piddir).check() == pid.PID_CHECK_NOTRUNNING
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses the permission bits")
+def test_monitor_reads_a_live_pid_from_a_read_only_piddir(tmp_path):
+    """The read-only monitor still reports a running service as running."""
+    piddir = _read_only_piddir(tmp_path, content=f"{os.getpid()}\n")
+
+    with pytest.raises(pid.PidFileAlreadyRunningError):
+        pid.PidFile(pidname="svc.pid", piddir=piddir).check()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses the permission bits")
+def test_monitor_reads_foreign_owned_pidfile_in_read_only_piddir(tmp_path):
+    """allow_foreign_owner and a read-only piddir together, the full recipe.
+
+    The documented monitoring example puts a foreign-owned file in a directory
+    the monitor cannot write. Both halves have to hold for the recipe to work.
+    """
+    piddir = _read_only_piddir(tmp_path)
+
+    with _foreign_owner():
+        pf = pid.PidFile(pidname="svc.pid", piddir=piddir, allow_foreign_owner=True)
+        assert pf.check() == pid.PID_CHECK_NOTRUNNING
+
+        # Without the opt-out the file ownership check still refuses it: the
+        # directory fix does not silently widen the file rule.
+        with pytest.raises(pid.PidFilePermissionError, match="owned by another user"):
+            pid.PidFile(pidname="svc.pid", piddir=piddir).check()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses the permission bits")
+def test_monitor_never_unlinks_a_pidfile_it_only_read(tmp_path):
+    """Relaxing the directory check must not hand a monitor an unlink.
+
+    Removal is armed by create() alone, so a monitor that only called check()
+    owes no cleanup, and the read-only directory refuses it anyway.
+    """
+    piddir = _read_only_piddir(tmp_path)
+    path = os.path.join(piddir, "svc.pid")
+
+    pf = pid.PidFile(pidname="svc.pid", piddir=piddir)
+    pf.check()
+    assert _need_cleanup(pf) is False
+    pf.close()
+
+    assert os.path.exists(path)
+    assert open(path).read() == "4242\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses the permission bits")
+def test_create_still_refuses_a_read_only_piddir(tmp_path):
+    """The write path keeps demanding a writable directory, loudly.
+
+    The relaxation is scoped to reads. create() has to fail rather than open a
+    pid file it cannot write, and it has to say so in terms of the directory.
+    """
+    piddir = _read_only_piddir(tmp_path)
+
+    with pytest.raises(OSError) as excinfo:
+        pid.PidFile(pidname="other.pid", piddir=piddir).create()
+
+    assert "cannot be written to" in str(excinfo.value) or "Permission denied" in str(excinfo.value)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses the permission bits")
+def test_unreadable_piddir_is_still_refused_for_a_monitor(tmp_path):
+    """R_OK is not relaxed along with W_OK: a monitor needs to read."""
+    piddir = os.path.join(str(tmp_path), "locked")
+    os.makedirs(piddir)
+    os.chmod(piddir, 0o000)
+
+    with pytest.raises(OSError, match="cannot be read"):
+        pid.PidFile(pidname="svc.pid", piddir=piddir).check()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="chown is refused on windows")
+def test_declared_uid_lets_an_instance_reclaim_its_chowned_pidfile(tmp_path):
+    """A service that chowns its pid file can still find it again.
+
+    create() chowns after validating, so the first claim works. The stale file
+    it leaves behind is the problem: trusted_uids() knows root and the caller,
+    and the caller is usually root precisely because it did the chown. Without
+    honouring the declared uid, the next instance cannot read or reclaim the
+    very file it asked to own.
+    """
+    piddir = str(tmp_path)
+    with open(os.path.join(piddir, "svc.pid"), "w") as fh:
+        fh.write("4242\n")
+
+    with _pidfile_owned_by(1000), patch("pid.posix.os.fchown", lambda *a: None):
+        assert pid.PidFile(pidname="svc.pid", piddir=piddir, uid=1000).check() == pid.PID_CHECK_NOTRUNNING
+
+        pf = pid.PidFile(pidname="svc.pid", piddir=piddir, uid=1000)
+        pf.create()
+        assert pf.filename is not None
+        assert open(pf.filename).read() == f"{os.getpid()}\n"
+        pf.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="chown is refused on windows")
+def test_declared_uid_does_not_trust_someone_elses_file(tmp_path):
+    """The declared uid is honoured only when the file actually carries it."""
+    piddir = str(tmp_path)
+    with open(os.path.join(piddir, "svc.pid"), "w") as fh:
+        fh.write("4242\n")
+
+    with _pidfile_owned_by(2000):
+        with pytest.raises(pid.PidFilePermissionError, match="owned by another user"):
+            pid.PidFile(pidname="svc.pid", piddir=piddir, uid=1000).check()
+
+        with pytest.raises(pid.PidFilePermissionError, match="owned by another user"):
+            pid.PidFile(pidname="svc.pid", piddir=piddir, uid=1000).create()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="chown is refused on windows")
+def test_declared_uid_does_not_change_the_undeclared_case(tmp_path):
+    """Nothing moves for a caller that never mentioned uid."""
+    piddir = str(tmp_path)
+    with open(os.path.join(piddir, "svc.pid"), "w") as fh:
+        fh.write("4242\n")
+
+    with _pidfile_owned_by(1000):
+        assert pid.PidFile().config.uid == -1
+        with pytest.raises(pid.PidFilePermissionError, match="owned by another user"):
+            pid.PidFile(pidname="svc.pid", piddir=piddir).check()
+        # The existing opt-out keeps working on its own.
+        assert pid.PidFile(pidname="svc.pid", piddir=piddir, allow_foreign_owner=True).check() == pid.PID_CHECK_NOTRUNNING
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="chown is refused on windows")
+def test_gid_is_never_part_of_the_ownership_check(tmp_path):
+    """gid= cannot make a file acceptable or unacceptable: the group is not consulted.
+
+    Only st_uid is inspected, so chown the group is free of consequences for
+    the ownership rule, which is why the gid option needed no fix at all.
+    """
+    piddir = str(tmp_path)
+    with open(os.path.join(piddir, "svc.pid"), "w") as fh:
+        fh.write("4242\n")
+
+    gid = os.getgid()
+
+    # Foreign uid, our gid: still foreign, still refused for writing.
+    with _pidfile_owned_by(1000):
+        with pytest.raises(pid.PidFilePermissionError, match="owned by another user"):
+            pid.PidFile(pidname="svc.pid", piddir=piddir, gid=gid).create()
+        assert pid.PidFile(pidname="svc.pid", piddir=piddir, gid=gid, allow_foreign_owner=True).check() == pid.PID_CHECK_NOTRUNNING
+
+    # Our uid, foreign gid: accepted, the group is not looked at.
+    with _pidfile_owned_by(os.geteuid()):
+        with patch("pid.posix.os.fchown", lambda *a: None):
+            pf = pid.PidFile(pidname="svc.pid", piddir=piddir, gid=4242)
+            pf.create()
+            pf.close()
+
+
+def test_trusted_uids_accepts_single_and_iterable_uids():
+    base_uids = trusted_uids()
+
+    assert trusted_uids(12345) == base_uids | {12345}
+    for uids in ((12345,), {12345}, [12345]):
+        assert trusted_uids(uids) == base_uids | {12345}
+
+
+def test_trusted_uids_ignores_negative_sentinel():
+    base_uids = trusted_uids()
+
+    assert trusted_uids(-1) == base_uids
+    assert trusted_uids((-1, 12345)) == base_uids | {12345}
+
+
+@pytest.mark.parametrize("uids", [True, [True]])
+def test_trusted_uids_rejects_booleans(uids):
+    with pytest.raises(TypeError, match="uids"):
+        trusted_uids(uids)

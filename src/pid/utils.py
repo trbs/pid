@@ -6,6 +6,7 @@ import errno
 import stat
 import weakref
 import tempfile
+from collections.abc import Iterable
 
 from typing import Any, Protocol
 
@@ -128,17 +129,30 @@ def lstat_or_none(path: str | bytes) -> os.stat_result | None:
         return None
 
 
-def trusted_uids() -> frozenset[int]:
-    """Return a set of trusted user ids.
+def trusted_uids(uids: int | Iterable[int] = ()) -> frozenset[int]:
+    """Return the system-trusted user ids plus any explicitly trusted ids.
 
-    User ids that cannot be an unprivileged local attacker.
+    User ids that cannot be an unprivileged local attacker are trusted by
+    default. Callers may supply additional ids they explicitly trust for their
+    own validation. Negative ids (including the -1 sentinel) are ignored.
     """
-    uids = [0]
+    if isinstance(uids, bool):
+        raise TypeError("uids must be an int or an iterable of ints, not bool")
+    if isinstance(uids, int):
+        uids = (uids,)
+
+    trusted = {0}
     if hasattr(os, "geteuid"):
-        uids.append(os.geteuid())
+        trusted.add(os.geteuid())
     if hasattr(os, "getuid"):
-        uids.append(os.getuid())
-    return frozenset(uids)
+        trusted.add(os.getuid())
+
+    for uid in uids:
+        if isinstance(uid, bool) or not isinstance(uid, int):
+            raise TypeError("uids must contain only ints")
+        if uid >= 0:
+            trusted.add(uid)
+    return frozenset(trusted)
 
 
 def symlink_is_trusted(st: os.stat_result, parent_st: os.stat_result) -> bool:

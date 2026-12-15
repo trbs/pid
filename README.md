@@ -122,6 +122,31 @@ The pid file itself is created with `mode`, which defaults to `0o644`
 pid owns it. Pass `mode=None` to skip the chmod and leave the file at system
 default permissions.
 
+Handing the pid file to another user
+-----------------------------------
+
+`uid` and `gid` chown the pid file after `create()` has claimed and locked it,
+which is how a process that starts as root hands ownership to the user it is
+about to become. `-1` leaves the corresponding id untouched, so `gid=999`
+changes only the group.
+
+```python
+# Starts as root, hands the pid file to user 999.
+with PidFile("some_service", uid=999, gid=999) as p:
+    os.setgid(999)
+    os.setuid(999)
+    ...
+
+# After a restart, the same declaration recognizes the file again.
+PidFile("some_service", uid=999).check()
+```
+
+The declaration is honoured only when the file actually carries that uid. A
+file owned by someone else is still refused, and `gid` is never part of the
+ownership decision at all, so chown the group has no bearing on it. On
+Windows, where there is no `chown`, passing `uid` or `gid` raises
+`PidFileConfigurationError` at construction.
+
 Pid directory modes
 -------------------
 

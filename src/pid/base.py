@@ -263,7 +263,7 @@ class PidFileBase:
             return
 
         self._create_piddir(piddir)
-        self._validate_piddir(piddir)
+        self._validate_piddir(piddir, require_write=True)
         self._pin_piddir(piddir)
 
     def _create_piddir(self, piddir: str) -> None:
@@ -292,8 +292,7 @@ class PidFileBase:
         self._validate_piddir(piddir)
         self._pin_piddir(piddir)
 
-    def _validate_piddir(self, piddir: str) -> None:
-        """Check that ``piddir`` is a directory we may use. Read-only."""
+    def _validate_piddir(self, piddir: str, require_write: bool = False) -> None:
         st = lstat_or_none(piddir)
 
         if st is not None and stat.S_ISLNK(st.st_mode):
@@ -308,7 +307,7 @@ class PidFileBase:
 
         if not effective_access(piddir, os.R_OK):
             raise IOError(f"Pid file directory '{piddir}' cannot be read")
-        if not effective_access(piddir, os.W_OK | os.X_OK):
+        if require_write and not effective_access(piddir, os.W_OK | os.X_OK):
             raise IOError(f"Pid file directory '{piddir}' cannot be written to")
 
         # O_NOFOLLOW only protects the last path component, so make sure the
@@ -577,7 +576,7 @@ class PidFileBase:
                 f"Refusing to use pid file '{self.__filename}' for {purpose} because it is not a regular file")
 
         # A pre-existing pid file owned by somebody else is not ours to modify.
-        if st.st_uid not in trusted_uids():
+        if st.st_uid not in trusted_uids(self._config.uid):
             if writable:
                 raise PidFilePermissionError(
                     f"Refusing to use pid file '{self.__filename}' for {purpose} because it is owned by another user")
