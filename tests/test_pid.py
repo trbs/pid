@@ -1418,7 +1418,9 @@ def test_pid_accepts_canonical_pid_forms(content, expected):
     with open(pidfile.filename, "w") as fh:
         fh.write(content)
 
-    assert pidfile.check() == expected
+    with patch("pid.posix.os.kill", side_effect=ProcessLookupError(errno.ESRCH, "No such process")) as mock_kill:
+        assert pidfile.check() == expected
+    mock_kill.assert_called_once_with(int(content), 0)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
