@@ -3754,3 +3754,205 @@ def test_pid_forked_child_close_with_explicit_cleanup_keeps_parents_pidfile(tmp_
     assert f"owner {parent_pid}" in lines, lines
 
     assert not os.path.exists(path)
+
+
+class _HandleSpy:
+    """Delegating wrapper around the pid file handle.
+
+    io.TextIOWrapper is immutable, so the write sequence in create() can only
+    be observed or interrupted by wrapping the handle it is handed. Records the
+    on-disk size and first line after every write/flush/truncate, optionally
+    raises before one named call, and optionally corrupts the read-back.
+    """
+
+    def __init__(self, fh, interrupt_at=None, interrupt_nth=1, exc=SystemExit, corrupt_readback=False):
+        self._fh = fh
+        self._interrupt_at = interrupt_at
+        self._interrupt_nth = interrupt_nth
+        self._exc = exc
+        self._corrupt_readback = corrupt_readback
+        self._truncated = False
+        self._calls = {}
+        self.interrupted = False
+        self.observed = []
+
+    def _note(self, name):
+        if name in ("write", "flush", "truncate"):
+            # fstat on our own descriptor is the same inode an external reader
+            # would open, and it reflects flush()/truncate() immediately.
+            size = os.fstat(self._fh.fileno()).st_size
+            self.observed.append((name, size))
+
+    def __getattr__(self, name):
+        attr = getattr(self._fh, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args, **kwargs):
+            self._calls[name] = self._calls.get(name, 0) + 1
+            # check() runs before the protected region and consumes the first
+            # seek(), so a named interrupt point needs its call index too.
+            if name == self._interrupt_at and self._calls[name] == self._interrupt_nth and not self.interrupted:
+                self.interrupted = True
+                raise self._exc(1)
+            result = attr(*args, **kwargs)
+            if name == "truncate":
+                self._truncated = True
+            self._note(name)
+            return result
+
+        return call
+
+    def read(self, *args, **kwargs):
+        if self._corrupt_readback and self._truncated:
+            return "0" * 8
+        return self._fh.read(*args, **kwargs)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return self._fh.__exit__(*exc_info)
+
+
+class _SpyPidFile(pid.PidFile):
+    """PidFile with the create() write sequence observed and interruptable."""
+
+    def __init__(self, *args, interrupt_at=None, interrupt_nth=1, exc=SystemExit, corrupt_readback=False, **kwargs):
+        self._interrupt_at = interrupt_at
+        self._interrupt_nth = interrupt_nth
+        self._exc = exc
+        self._corrupt_readback = corrupt_readback
+        self.spy = None
+        super().__init__(*args, **kwargs)
+
+    def _chmod(self, fh):
+        if self._interrupt_at == "chmod":
+            raise self._exc(1)
+        return super()._chmod(fh)
+
+    def _open_pidfile(self, flags, mode, purpose): # type: ignore[override]
+        fh = super()._open_pidfile(flags, mode, purpose)
+        if purpose != "creating":
+            return fh
+        self.spy = _HandleSpy(
+            fh,
+            interrupt_at=self._interrupt_at,
+            interrupt_nth=self._interrupt_nth,
+            exc=self._exc,
+            corrupt_readback=self._corrupt_readback,
+        )
+        return self.spy
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+# check() runs before the protected region and consumes the first seek(), so
+# the seek inside the write sequence is the second one. write/flush/truncate
+# only ever happen there.
+@pytest.mark.parametrize("interrupt_at, interrupt_nth", [
+    ("chmod", 1),
+    ("seek", 2),
+    ("write", 1),
+    ("flush", 1),
+    ("truncate", 1),
+])
+@pytest.mark.parametrize("exc", [SystemExit, KeyboardInterrupt])
+def test_create_interrupted_leaves_no_orphan_pidfile(tmp_path, interrupt_at, interrupt_nth, exc):
+    # _register_term_signal() turns SIGTERM into SystemExit(1) and Ctrl+C is a
+    # KeyboardInterrupt, either of which can be delivered in the middle of the
+    # write. Before the fix, cleanup was armed only after the write, so an
+    # interruption left a 0 byte pid file that no process would ever remove and
+    # that a supervisor read as "not running" while the service was starting.
+    piddir = str(tmp_path)
+    path = os.path.join(piddir, "svc.pid")
+
+    pidfile = _SpyPidFile(
+        pidname="svc.pid", piddir=piddir, interrupt_at=interrupt_at, interrupt_nth=interrupt_nth, exc=exc)
+    with pytest.raises(exc):
+        pidfile.create()
+
+    # The orphan is gone, and nothing is left armed to remove it later.
+    assert not os.path.exists(path), f"{interrupt_at} left an orphan pid file"
+    assert _fh(pidfile) is None
+    assert _need_cleanup(pidfile) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_create_never_leaves_pidfile_empty_or_without_new_pid(tmp_path):
+    # The ordering is the fix: write, flush, then truncate. Truncating first
+    # exposed a window where the file existed but named nobody. Over a long
+    # stale pid, every state observable during the write must still carry the
+    # new pid on its first line, which is all check() reads.
+    piddir = str(tmp_path)
+    path = os.path.join(piddir, "svc.pid")
+    with open(path, "w") as fh:
+        fh.write("4000000\n")
+
+    pidfile = _SpyPidFile(pidname="svc.pid", piddir=piddir)
+    pidfile.create()
+
+    expected = str(os.getpid()).encode()
+    # truncate() is the last step, so by then the new pid is already on disk.
+    assert pidfile.spy is not None
+    assert pidfile.spy.observed[-1][0] == "truncate", pidfile.spy.observed
+    assert pidfile.spy.observed[-1][1] == len(expected) + 1, pidfile.spy.observed
+    for name, size in pidfile.spy.observed:
+        assert size > 0, f"pid file was 0 bytes after {name}"
+
+    assert open(path, "r").read() == f"{os.getpid()}\n"
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_create_overwrites_instead_of_appending(tmp_path):
+    # O_APPEND is gone from the create open. If it came back while the write
+    # moved ahead of the truncate, every write would land after the stale pid
+    # and the file would name two processes.
+    piddir = str(tmp_path)
+    path = os.path.join(piddir, "svc.pid")
+    with open(path, "w") as fh:
+        fh.write("4000000\n")
+
+    pidfile = pid.PidFile(pidname="svc.pid", piddir=piddir)
+    pidfile.create()
+
+    assert open(path, "r").read() == f"{os.getpid()}\n"
+    pidfile.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_create_refuses_when_read_back_disagrees(tmp_path):
+    # create() knows the exact bytes it expects, so it can verify them at the
+    # one place where that is possible. A short or partially flushed write must
+    # not be reported as a successful start, and must not leave the file behind.
+    piddir = str(tmp_path)
+    path = os.path.join(piddir, "svc.pid")
+
+    pidfile = _SpyPidFile(pidname="svc.pid", piddir=piddir, corrupt_readback=True)
+    with pytest.raises(pid.exceptions.PidFileError):
+        pidfile.create()
+
+    assert not os.path.exists(path)
+    assert _fh(pidfile) is None
+    assert _need_cleanup(pidfile) is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="does not run on windows")
+def test_fsync_knob(tmp_path):
+    # Off by default: flush() is enough for other processes to see the pid,
+    # and fsync() adds a real disk wait to every start.
+    assert pid.PidFile(pidname="svc.pid", piddir=str(tmp_path)).config.fsync is False
+
+    with patch("os.fsync") as mock_fsync:
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=str(tmp_path))
+        pidfile.create()
+        assert mock_fsync.call_count == 0
+        pidfile.close()
+
+    with patch("os.fsync") as mock_fsync:
+        pidfile = pid.PidFile(pidname="svc.pid", piddir=str(tmp_path), fsync=True)
+        pidfile.create()
+        assert mock_fsync.call_count == 1
+        assert pidfile.filename is not None
+        assert open(pidfile.filename, "r").read() == f"{os.getpid()}\n"
+        pidfile.close()

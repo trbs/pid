@@ -115,6 +115,7 @@ class PidFileBase:
         lazy: bool = False,
         piddir_pinning: PinningPolicy | str = PinningPolicy.AUTO,
         create_piddir_on_setup: bool = False,
+        fsync: bool = False,
         chmod: int | None | _UnsetType = _UNSET,
     ):
         config = self._config_class(
@@ -136,6 +137,7 @@ class PidFileBase:
             lazy=lazy,
             piddir_pinning=piddir_pinning,
             create_piddir_on_setup=create_piddir_on_setup,
+            fsync=fsync,
             chmod=chmod,
         )
         self._config = config
@@ -376,7 +378,7 @@ class PidFileBase:
         self.__piddir_fd = new_fd
         self.__piddir_pid = pid
 
-    def _open_pidfile(self, flags: int, mode: Literal["r", "a+"], purpose: str) -> TextIO:
+    def _open_pidfile(self, flags: int, mode: Literal["r", "r+"], purpose: str) -> TextIO:
         if not self.__filename:
             raise PidFileError("Cannot open pid file because filename is not set")
 
@@ -697,7 +699,10 @@ class PidFileBase:
         if fh is None:
             # NB: no O_TRUNC/O_EXCL here -- the file is only truncated below, after
             # check() has cleared it, and stale pidfiles have to stay reusable.
-            fh = self._open_pidfile(os.O_RDWR | os.O_CREAT | os.O_APPEND, "a+", "creating")
+            # NB: no O_APPEND either. Append would send every write to the end of
+            # the file no matter where we seek, which is what forced the
+            # truncate-before-write ordering that leaves a 0 byte window (CWE-365).
+            fh = self._open_pidfile(os.O_RDWR | os.O_CREAT, "r+", "creating")
             self.__fh = fh
             # Remember which inode we actually took ownership of, so close() can
             # tell our file from one that was swapped in later (CWE-367).
@@ -735,17 +740,39 @@ class PidFileBase:
             fh.close()
             raise PidFileAlreadyLockedError("Pid file is locked by another process")
 
-        self._chmod(fh)
-        self._chown(fh)
-
-        fh.seek(0)
-        fh.truncate()
-        # pidfile must be composed of the pid number and a newline character
-        fh.write(f"{self.__pid}\n")
-        fh.flush()
-        fh.seek(0)
         self.__need_cleanup = True
         self.__cleanup_pid = os.getpid()  # the process that created the pid file is the one that owns the cleanup
+
+        try:
+            self._chmod(fh)
+            self._chown(fh)
+
+            # Write before truncating.
+            # pidfile must be composed of the pid number and a newline character
+            fh.seek(0)
+            fh.write(f"{self.__pid}\n")
+            fh.flush()
+            fh.truncate()
+
+            if self._config.fsync:
+                os.fsync(fh.fileno())
+
+            fh.seek(0)
+            if fh.read(len(str(self.__pid)) + 1) != f"{self.__pid}\n":
+                raise PidFileError(
+                    f"Pid file '{self.__filename}' got corrupted while writing: does not contain the expected pid")
+        except BaseException:
+            # Not Exception: sigterm_noop_handler() turns SIGTERM into
+            # SystemExit(1), Ctrl+C is a KeyboardInterrupt, and both can be
+            # delivered right here. Whatever interrupted us, we hold the file,
+            # so we are the only one who can keep it from being left behind.
+            try:
+                self.close(cleanup=True)
+            except OSError as exc:
+                # A failed flush usually fails again on close, so log it and let the original exception propagate.
+                logger.debug("%r could not close pid file after interrupted write: %s", self, exc)
+            raise
+
         return self
 
     def close(self, fh: TextIO | None = None, cleanup: bool | None = None) -> None:

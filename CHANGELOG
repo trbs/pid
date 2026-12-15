@@ -48,6 +48,7 @@ Changelog
    each convinced it was the singleton and destroying the running owner's pid.
    Such an attempt now raises `PidFileAlreadyLockedError` before the file is
    modified, and its permissions are left untouched.
+- An interrupted `create()` no longer leaves an orphan pid file behind.
 - Directories the library creates are made with `mkdir_mode` (default
    `pid.config.DEFAULT_DIR_MODE`, `0o755`) instead of the `0o777 & ~umask` that
    `os.makedirs()` uses (CWE-276). Under a permissive umask that default left a
