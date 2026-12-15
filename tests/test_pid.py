@@ -3831,9 +3831,9 @@ class _SpyPidFile(pid.PidFile):
             raise self._exc(1)
         return super()._chmod(fh)
 
-    def _open_pidfile(self, flags, mode, purpose): # type: ignore[override]
-        fh = super()._open_pidfile(flags, mode, purpose)
-        if purpose != "creating":
+    def _open_pidfile(self, create=False): # type: ignore[override]
+        fh = super()._open_pidfile(create=create)
+        if not create:
             return fh
         self.spy = _HandleSpy(
             fh,

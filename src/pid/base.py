@@ -378,7 +378,18 @@ class PidFileBase:
         self.__piddir_fd = new_fd
         self.__piddir_pid = pid
 
-    def _open_pidfile(self, flags: int, mode: Literal["r", "r+"], purpose: str) -> TextIO:
+    def _open_pidfile(self, create: bool = False) -> TextIO:
+        """Open the pid file"""
+        # NB: no O_TRUNC/O_EXCL for the create path -- the file is only truncated
+        # by create(), after check() has cleared it, and stale pidfiles have to
+        # stay reusable.
+        # NB: no O_APPEND either. Append would send every write to the end of the
+        # file no matter where we seek, which is what forced the
+        # truncate-before-write ordering that leaves a 0 byte window (CWE-365).
+        flags = (os.O_RDWR | os.O_CREAT) if create else os.O_RDONLY
+        mode: Literal["r", "r+"] = "r+" if create else "r"
+        purpose = "creating" if create else "checking"
+
         if not self.__filename:
             raise PidFileError("Cannot open pid file because filename is not set")
 
@@ -636,7 +647,7 @@ class PidFileBase:
             if st is None or (not stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)):
                 return PID_CHECK_NOFILE
 
-            with self._open_pidfile(os.O_RDONLY, "r", "checking") as fh:
+            with self._open_pidfile() as fh:
                 return self._inner_check(fh)
 
         return self._inner_check(self.__fh)
@@ -697,12 +708,7 @@ class PidFileBase:
                     fh = None
 
         if fh is None:
-            # NB: no O_TRUNC/O_EXCL here -- the file is only truncated below, after
-            # check() has cleared it, and stale pidfiles have to stay reusable.
-            # NB: no O_APPEND either. Append would send every write to the end of
-            # the file no matter where we seek, which is what forced the
-            # truncate-before-write ordering that leaves a 0 byte window (CWE-365).
-            fh = self._open_pidfile(os.O_RDWR | os.O_CREAT, "r+", "creating")
+            fh = self._open_pidfile(create=True)
             self.__fh = fh
             # Remember which inode we actually took ownership of, so close() can
             # tell our file from one that was swapped in later (CWE-367).
